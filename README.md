@@ -1,6 +1,10 @@
-# Miniature Chess
+# Anything Chess
 
-A playable pixel chess game with little walking characters and unexpected visitors.
+A chess competition where anything, anywhere, could happen. Hold your nerve. Even a winning position can change in a moment.
+
+**[Play Anything Chess](https://jolinnnnn213.github.io/anything-chess/)**
+
+![Anything Chess gameplay with close-up captures, a cat, a UFO, and checkmate](anything-chess.gif)
 
 Play against the computer or choose **Level > Two players** to play together on one device. Use **Flip** to switch the side you control against the computer.
 
@@ -10,9 +14,9 @@ Click or drag your piece to a highlighted square. Arrow keys and Enter also work
 
 ## Surprises
 
-Cats race through the board, dogs leave blocked squares, pieces take naps, UFOs take pieces, and dragons carry pieces away before returning them. Random events can be toggled in Settings.
+Keep your eyes on the board. You never know what the next turn might bring.
 
-Pieces near a mess look disgusted. Trying to grab an opponent's piece earns an angry red X.
+Random events can be toggled in Settings.
 
 ## Hosting
 
@@ -20,4 +24,4 @@ This version is a self-contained static page. Open `index.html` locally, or enab
 
 ## Artwork
 
-Character artwork comes from the supplied *Fluorescent Hand-Drawn Chess Miniatures* and *Cheerful Blue Marker Chess Set* reference sheets. No license for redistribution is asserted here.
+Character artwork created by Jolin Li. No license for redistribution is asserted here.
