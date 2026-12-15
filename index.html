@@ -34,6 +34,13 @@ dialog footer{display:flex;gap:.65em;justify-content:center;flex-wrap:wrap;margi
 dialog button{padding:.38em .6em;border:2px solid black;box-shadow:2px 2px black;font-size:.8em}
 dialog button:active{transform:translate(2px,2px);box-shadow:none}
 dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixelated}
+dialog:has(img){width:min(29em,96vw);padding:1em}
+dialog:has(img) footer{display:grid;grid-template-columns:repeat(5,1fr);gap:.4em}
+dialog:has(img) button{padding:.5em 0;min-width:0;font-size:min(.78em,3.25vw)}
+dialog:has(img) button:last-child{border-color:#5327a3;box-shadow:2px 2px #5327a3}
+dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;color:#421994}
+#flash{position:fixed;inset:0;z-index:5;pointer-events:none;background:white;opacity:0}
+#menu{max-height:calc(100svh - 48px);overflow:auto}
 #log{max-height:46dvh;overflow:auto;font-size:.82em}
 #log div{display:grid;grid-template-columns:1fr 3fr 3fr;gap:.3em;padding:.4em .2em;line-height:1.25}
 #log div:nth-child(2n){background:#f0f0f2}
@@ -68,6 +75,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
 <main><canvas id="board" tabindex="0" role="application" aria-label="Chessboard. Use arrows to choose a square, Enter to select or move, and Escape to cancel."></canvas>
 <div id="alert" role="status" hidden></div></main>
 <nav id="quick" aria-label="Game controls"><button id="undo">Undo</button><button id="flip">Flip</button><button id="hint">Hint</button><button id="moves">Moves</button></nav><dialog id="dialog"></dialog>
+<div id="flash" aria-hidden="true"></div>
 <script>(() => {
   // chess.mjs
   var START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -116,7 +124,8 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       blocked: [],
       sleep: null,
       dragon: null,
-      events: []
+      events: [],
+      bench: { w: [], b: [] }
     };
   }
   function attacked(cells, at2, color, sources) {
@@ -170,7 +179,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
         }
         if (attacked(place(cells, m), p2.type === "k" ? to : kingSquare, turn)) return;
         if (p2.type === "p" && (to < 8 || to >= 112)) {
-          for (const promotion of "qrbn") moves.push({ ...m, promotion });
+          for (const promotion of "qrbnw") moves.push({ ...m, promotion });
         } else moves.push(m);
       };
       if (p2.type === "p") {
@@ -201,16 +210,49 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     }
     return moves;
   }
+  function sideline(bench, { color, type }) {
+    return { ...bench, [color]: [...bench[color], type] };
+  }
+  var homes = { p: "decfbgah", r: "ah", n: "bg", b: "cf", q: "d" };
+  function castSpell(pos) {
+    const { cells, bench } = pos;
+    pos.bench = { w: [], b: [] };
+    pos.rights = "";
+    pos.sleep = null;
+    for (const i of squares) {
+      const piece = cells[i];
+      if (!piece?.color || piece.type === "k") continue;
+      pos.bench[piece.color].push(piece.type === "w" ? "p" : piece.type);
+      cells[i] = null;
+    }
+    for (const color of "wb") {
+      const foe = other(color), king2 = kingAt(pos, foe);
+      for (const type of bench[color]) {
+        const ranks = type === "p" ? "234567" : "12345678";
+        const files2 = new Set(homes[type] + "abcdefgh");
+        placePiece: for (const rank of color === "w" ? ranks : [...ranks].reverse()) {
+          for (const file of files2) {
+            const i = index[file + rank];
+            if (cells[i]) continue;
+            cells[i] = { color, type };
+            if (!attacked(cells, king2, foe)) break placePiece;
+            cells[i] = null;
+          }
+        }
+      }
+    }
+  }
   function after(pos, m) {
     let rights = pos.rights;
     if (m.piece === "k") rights = rights.replace(m.color === "w" ? /[KQ]/g : /[kq]/g, "");
     for (const sq of [m.from, m.to]) if (rookRights[sq]) rights = rights.replace(rookRights[sq], "");
     const from = index[m.from], to = index[m.to];
     const nap = pos.sleep;
-    return {
+    const next = {
       cells: place(pos.cells, m),
       turn: other(pos.turn),
       rights,
+      bench: m.captured ? sideline(pos.bench, pos.cells[index[m.captureSquare]]) : pos.bench,
       blocked: pos.blocked,
       events: [],
       dragon: pos.dragon && { ...pos.dragon, left: Math.max(0, pos.dragon.left - 1) },
@@ -218,6 +260,8 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       ep: m.piece === "p" && Math.abs(to - from) === 32 ? (from + to) / 2 : void 0,
       half: m.piece === "p" || m.captured ? 0 : pos.half + 1
     };
+    if (m.promotion === "w") castSpell(next);
+    return next;
   }
   function notation(m, moves) {
     if (m.rookFrom) return m.to[0] === "g" ? "O-O" : "O-O-O";
@@ -246,17 +290,21 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     pos.board = {};
     for (const i of squares) if (pos.cells[i]?.color) pos.board[names[i]] = pos.cells[i];
     const ep = pos.legal.some((m) => m.captureSquare && m.captureSquare !== m.to) ? pos.ep : "-";
-    pos.key = JSON.stringify([pos.board, pos.turn, pos.rights, ep, pos.blocked, pos.sleep, pos.dragon]);
+    pos.key = JSON.stringify([pos.board, pos.turn, pos.rights, ep, pos.blocked, pos.sleep, pos.dragon, pos.bench]);
     return pos;
   }
   function eventPosition(game2, kind, square) {
     const i = index[square];
     if (typeof square !== "string" || names[i] !== square || game2.result() || kind !== "return" && game2.inCheck()) return null;
     const pos = game2.position, occupant = pos.cells[i];
-    if (occupant === wall || (kind === "return" || kind === "dog" ? occupant : !occupant)) return null;
-    const piece = kind === "return" ? pos.dragon?.piece : occupant;
+    if (kind !== "cow" && (occupant === wall || (kind === "return" || kind === "dog" ? occupant : !occupant))) return null;
+    const piece = kind === "return" ? pos.dragon?.piece : kind === "cow" ? null : occupant;
     const next = { ...pos, cells: pos.cells.slice(), events: [...pos.events, { kind, square, piece }] };
-    if (kind === "dog") {
+    if (kind === "cow") {
+      next.blocked = pos.blocked.filter((s) => s[1] !== square[1]);
+      for (const s of pos.blocked) if (s[1] === square[1]) next.cells[index[s]] = null;
+      for (const color of "wb") if (attacked(next.cells, kingAt(next, color), color)) return null;
+    } else if (kind === "dog") {
       next.cells[i] = wall;
       next.blocked = [...pos.blocked, square].sort();
       if (i === pos.ep) next.ep = void 0;
@@ -264,7 +312,10 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       if (piece.type === "k" || kind === "dragon" && pos.dragon) return null;
       if (kind === "dragon") next.dragon = { piece, square, left: 4 };
       next.cells[i] = null;
-      if (kind === "ufo") next.half = 0;
+      if (kind === "ufo") {
+        next.half = 0;
+        next.bench = sideline(pos.bench, piece);
+      }
       if (rookRights[square]) next.rights = pos.rights.replace(rookRights[square], "");
       if (i === pos.ep - forward(pos.turn)) next.ep = void 0;
       if (pos.sleep?.square === square) next.sleep = null;
@@ -305,7 +356,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       const next = eventPosition(this, kind, square);
       if (!next) return false;
       this.positions[this.positions.length - 1] = next;
-      if (this.history.length) this.history.at(-1).events = next.events;
+      if (this.history.length) Object.assign(this.history.at(-1), { events: next.events, bench: next.bench });
       return true;
     }
     moves() {
@@ -329,7 +380,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       if (!m) return null;
       this.positions.push(prepare(after(this.position, m)));
       const san = notation(m, moves) + (this.inCheck() ? this.position.legal.length ? "+" : "#" : "");
-      const played = { ...m, san };
+      const played = { ...m, san, bench: this.position.bench };
       this.history.push(played);
       return played;
     }
@@ -599,7 +650,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     const c = paper, one = Math.max(0.85, Math.round(scale * 0.015 * ratio) / ratio);
     c.fillStyle = white;
     c.fillRect(0, 0, width, height);
-    const ink4 = pattern(c, "ink", Math.max(0.82, Math.round(scale * 0.013 * ratio) / ratio));
+    const ink5 = pattern(c, "ink", Math.max(0.82, Math.round(scale * 0.013 * ratio) / ratio));
     const dots = pattern(c, "dots", Math.max(0.78, Math.round(scale * 0.012 * ratio) / ratio));
     c.fillStyle = black;
     const back = Math.min(project(0, -4.19).y, project(0, 4.19).y);
@@ -627,7 +678,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     quad(c, -4.038, -4.038, 8.076, 8.076, black, black, 2 * one, -0.108);
     quad(c, -4.038, -4.038, 8.076, 8.076, white, black, one * 1.65);
     for (let i = -4; i < 4; i++) for (let j = -4; j < 4; j++) {
-      quad(c, i, j, 1, 1, i + j & 1 ? ink4 : white, black, one * 1.22);
+      quad(c, i, j, 1, 1, i + j & 1 ? ink5 : white, black, one * 1.22);
     }
     quad(c, -4, -4, 8, 8, null, black, one * 2.1);
     if (view.labels) {
@@ -669,40 +720,32 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       stride: Math.min(1, 9 * f, 9 * (1 - f))
     };
   }
-  function captures(moves) {
-    const bench = { w: [], b: [] };
-    for (const move of moves) {
-      if (move.captured) bench[move.color === "w" ? "b" : "w"].push(move.captured);
-      for (const e of move.events || []) if (e.kind === "ufo") bench[e.piece.color].push(e.piece.type);
-    }
-    return bench;
-  }
 
   // marker.mjs
-  function grain(x, y, w, h, angle = 0) {
-    p.save();
-    p.clip();
-    p.translate(x, y);
-    p.rotate(0.42 + angle);
+  function grain(x, y, w, h, angle = 0, p2 = p) {
+    p2.save();
+    p2.clip();
+    p2.translate(x, y);
+    p2.rotate(0.42 + angle);
     const r = Math.max(w, h);
-    p.scale(r, r);
-    p.lineCap = "round";
+    p2.scale(r, r);
+    p2.lineCap = "round";
     for (let i = -8; i <= 8; i++) {
       const a = i * 0.156 + 0.021 * Math.sin(87 * i);
-      p.beginPath();
-      p.moveTo(a, -1);
-      p.quadraticCurveTo(a + 0.055, -0.36, a - 0.052, 1);
-      p.lineWidth = 0.08 + 0.021 * Math.cos(i * 12);
-      p.strokeStyle = "#86204514";
-      p.stroke();
-      p.beginPath();
-      p.moveTo(a + 0.05, -1);
-      p.quadraticCurveTo(a + 0.102, -0.36, a, 1);
-      p.lineWidth = 0.041;
-      p.strokeStyle = i % 3 ? "#ffffd934" : "#fffff060";
-      p.stroke();
+      p2.beginPath();
+      p2.moveTo(a, -1);
+      p2.quadraticCurveTo(a + 0.055, -0.36, a - 0.052, 1);
+      p2.lineWidth = 0.08 + 0.021 * Math.cos(i * 12);
+      p2.strokeStyle = "#86204514";
+      p2.stroke();
+      p2.beginPath();
+      p2.moveTo(a + 0.05, -1);
+      p2.quadraticCurveTo(a + 0.102, -0.36, a, 1);
+      p2.lineWidth = 0.041;
+      p2.strokeStyle = i % 3 ? "#ffffd934" : "#fffff060";
+      p2.stroke();
     }
-    p.restore();
+    p2.restore();
   }
 
   // sky.mjs
@@ -1007,6 +1050,77 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     animal(false, t, (pos - start2) * dir / u * 5.4, moving, sit, 0);
     p.restore();
   }
+  function cowPath({ square, dir, stops, start: start2, duration: duration2 }, now) {
+    const { y, u } = center(square);
+    const edge = dir > 0 ? -u : width + u, span = width + 2 * u;
+    const stride = duration2 - stops.length * 1.2;
+    const t = now - start2, eaten = [];
+    let elapsed = t, dip = 0, chew = 0, walk = 1;
+    for (const s of stops) {
+      const arrival = ((center(s).x - edge) * dir - 0.49 * u) / span * stride;
+      const pause = elapsed - arrival;
+      if (pause < 0) break;
+      if (pause >= 0.5) eaten.push(s);
+      elapsed -= Math.min(1.2, pause);
+      if (pause < 1.2) {
+        walk = 0;
+        dip = clamp2(pause * 2.5) * clamp2((0.93 - pause) * 3);
+        chew = clamp2((pause - 0.46) * 16) * clamp2((1.2 - pause) * 5);
+        break;
+      }
+    }
+    return { x: edge + dir * span * elapsed / stride, y, u, t: t / duration2, dir, walk, dip, chew, eaten, step: span * elapsed / stride / u * 5 };
+  }
+  function drawCow({ x, y, u, t, dir, walk, dip, chew, step }) {
+    const back = -43 - 3 * cos(step * 2) * walk;
+    const milk = "#fffdf4", shade = "#abb7ed";
+    p.save();
+    p.translate(x, y + u * 0.12);
+    p.scale(dir * u / 100, u / 100);
+    p.lineCap = "round";
+    spot("#21113750", 0, 0, 47, 7);
+    const swish = sin(t * 34);
+    stroke(ink, 5, -34, back - 8, -52, back - 13, -59, back + 13 + 13 * swish);
+    spot(ink, -60, back + 15 + 13 * swish, 6, 10, 0.5 + 0.4 * swish);
+    for (const side of [-1, 1]) {
+      for (const leg of [-1, 1]) {
+        const phase = step + (side === 1 ? PI : 0) + leg * 1.2, hip = leg * 25 + side * 6;
+        const toe = hip + 15 * sin(phase) * walk, heel = -6 - 9 * Math.max(0, cos(phase)) * walk;
+        stroke(side < 0 ? shade : milk, 13, hip, back, hip - 4 * leg, -20, toe, heel);
+        spot(ink, toe + 2, heel, 9, 6);
+      }
+      if (side > 0) break;
+      spot(pink, -11, back + 21, 14, 9);
+      spot(shade, 0, back + 2, 46, 29);
+      spot(milk, 0, back, 46, 28);
+      spot(ink, -25, back - 6, 16, 16);
+      spot(ink, -13, back - 15, 11, 11);
+      spot(ink, 8, back + 12, 14, 13, 0.4);
+      spot(ink, 11, back - 14, 5, 5);
+    }
+    stroke(blue, 10, 25, back - 17, 17, back + 1, 31, back + 16);
+    spot(gold, 29, back + 16, 9, 10);
+    stroke(ear, 4, 21, back + 23, 36, back + 23);
+    p.translate(40, back - 21 + 29 * dip + 2 * sin(step) * walk);
+    p.rotate(0.27 * dip + 0.04 * sin(step) * walk);
+    for (const side of [-1, 1]) {
+      stroke(coat, 8, side * 13, -17, side * 24, -21, side * 21, -32);
+      spot(ink, side * 26, -9, 13, 8, side * (0.32 + 0.18 * sin(t * 45)));
+      spot(pink, side * 27, -8, 7, 4, side * 0.32);
+    }
+    spot(milk, 0, 0, 26, 26);
+    spot(ink, -10, -9, 13, 15, 0.5);
+    for (const side of [-1, 1]) {
+      const eye = 5 + side * 12, c = side < 0 ? milk : ink;
+      if (dip > 0.65 || chew > 0.6) stroke(c, 3, eye - 4, -3, eye, -9, eye + 4, -3);
+      else spot(c, eye, -5, 3, 4.5);
+    }
+    p.translate(14 + chew * 3 * sin(t * 137), 20 + chew * 2 * cos(t * 137));
+    spot("#ff7fac", 0, 0, 23, 14);
+    for (const side of [-1, 1]) spot(ink, side * 9, -3, 3, 4, side * 0.4);
+    stroke(ink, 2.6, -6, 6, 0, 10 - 6 * chew * sin(t * 137), 6, 6);
+    p.restore();
+  }
   var crossing = 1.86;
   function catPath(run, q, elapsed) {
     const { dir } = run, { y, u } = q, t = elapsed / crossing;
@@ -1051,6 +1165,177 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     p.restore();
   }
 
+  // witch.mjs
+  var tau2 = Math.PI * 2;
+  var { sin: sin2, cos: cos2 } = Math;
+  var clamp3 = (x) => Math.min(1, Math.max(0, x));
+  var ease = (x) => clamp3(x) ** 2 * (3 - 2 * clamp3(x));
+  var gold2 = "#ffec08";
+  var pink2 = "#ff4c92";
+  var violet = "#7135cf";
+  var mint = "#77fbe8";
+  var ink2 = "#391e64";
+  var sprites = {};
+  function star(c, x, y, r, color) {
+    c.fillStyle = color;
+    c.fillRect(x - r, y - r * 0.19, 2 * r, 0.38 * r);
+    c.fillRect(x - r * 0.19, y - r, 0.38 * r, 2 * r);
+    c.fillRect(x - r * 0.46, y - r * 0.46, 0.92 * r, 0.92 * r);
+  }
+  function witchFrame(color) {
+    if (sprites[color]) return sprites[color];
+    const canvas2 = document.createElement("canvas"), c = canvas2.getContext("2d");
+    canvas2.width = 300;
+    canvas2.height = 328;
+    c.scale(2, 2);
+    c.translate(66, 162);
+    c.lineCap = c.lineJoin = "round";
+    const hair = color === "w" ? gold2 : "#098df5", robe = color === "w" ? pink2 : "#1964da";
+    function oval3(col, x, y, w, h, a = 0) {
+      c.beginPath();
+      c.ellipse(x, y, w, h, a, 0, tau2);
+      c.fillStyle = col;
+      c.fill();
+      if (w > 11 && h > 8) grain(x, y, w, h, a, c);
+    }
+    function line(col, w, x, y, ...points) {
+      c.beginPath();
+      c.moveTo(x, y);
+      if (points.length === 2) c.lineTo(...points);
+      else c.quadraticCurveTo(...points);
+      c.strokeStyle = col;
+      c.lineWidth = w;
+      c.stroke();
+    }
+    for (const side of [-1, 1]) {
+      oval3(hair, side * 29, -57, 18, 27, -side * 0.41);
+      oval3(hair, side * 36, -43, 17, 15);
+      oval3(ink2, side * 16, -11, 14, 8, side * 0.16);
+    }
+    oval3(hair, 0, -5, 39, 5);
+    oval3(violet, 0, -33, 32, 22);
+    for (let i = -2; i <= 2; i++) line(robe, 14, i * 6, -52, i * 16, -22);
+    line("#ff8b1c", 7, -15, -52, 0, -32, 15, -52);
+    star(c, 0, -38, 8, gold2);
+    oval3(robe, -26, -38, 11, 14, 0.58);
+    oval3("#ffab9b", -34, -35, 7, 8);
+    line(robe, 17, 21, -41, 39, -51);
+    line(ink2, 6, 39, -42, 63, -95);
+    line("#fe865e", 3, 37, -42, 61, -95);
+    oval3("#ffab9b", 43, -51, 8, 8);
+    star(c, 64, -96, 16, gold2);
+    star(c, 64, -96, 8, "#fffde6");
+    oval3("#ffaca3", 0, -73, 29, 23);
+    for (const s of [-1, 1]) {
+      oval3(pink2, 18 * s, -65, 5, 3);
+      oval3(ink2, 11 * s, -71, 2.6, 4);
+      oval3("#fff", 11 * s - 0.6, -73, 0.9, 1.3);
+      line(hair, 8, 1, -88, 11 * s, -81, 25 * s, -80);
+    }
+    line(ink2, 2.8, -4, -65, 0, -60, 4, -65);
+    c.beginPath();
+    c.moveTo(-40, -92);
+    c.quadraticCurveTo(-28, -126, -10, -150);
+    c.quadraticCurveTo(-4, -160, 26, -145);
+    c.lineTo(7, -142);
+    c.lineTo(37, -94);
+    c.closePath();
+    c.fillStyle = c.strokeStyle = violet;
+    c.lineWidth = 7;
+    c.stroke();
+    c.fill();
+    grain(0, -123, 41, 39, 0, c);
+    line("#a065eb", 4, -28, -109, -15, -138, -7, -145);
+    line(robe, 12, -34, -102, 0, -108, 32, -104);
+    oval3(ink2, 0, -90, 56, 11, -0.054);
+    oval3(violet, 0, -94, 57, 10, -0.054);
+    oval3(gold2, 0, -101, 10, 10);
+    oval3(violet, 4, -104, 8, 8);
+    star(c, 29, -144, 8, gold2);
+    star(c, -8, -124, 6, mint);
+    return sprites[color] = canvas2;
+  }
+  var whiten = (t) => ease((t - 0.39) / 0.08) - ease((t - 0.67) / 0.12);
+  function spell(scene2, t) {
+    const { x, y, u } = project(0, 0), from = center(scene2.square);
+    const dir = from.x < x ? 1 : -1;
+    const lift = ease(t / 0.22), charge = ease((t - 0.15) / 0.16), beam = ease((t - 0.27) / 0.14);
+    const sx = from.x + (x - dir * 1.46 * u - from.x) * lift;
+    const sy2 = from.y + (y + 0.74 * u - from.y) * lift - u * (0.38 * sin2(Math.PI * lift) + 0.056 * sin2(34 * t));
+    const scale2 = u * (5e-3 + 6e-3 * lift);
+    p.save();
+    if (t < 0.5) {
+      p.globalAlpha = lift * 0.61;
+      p.fillStyle = "#22144c";
+      p.fillRect(0, 0, width, height);
+      p.globalAlpha = lift;
+      for (let i = 0; i < 32; i++) {
+        const a = t * 9 + i * 2.4, r = u * (0.56 + i % 9 * 0.098);
+        star(p, sx + cos2(a) * r, sy2 - u * 0.65 + sin2(a) * r, u * (0.038 + 0.017 * sin2(i + 41 * t)), [mint, gold2, pink2, "white"][i % 4]);
+      }
+      p.globalAlpha = 1;
+      p.save();
+      p.translate(sx, sy2);
+      p.scale(dir * scale2, scale2);
+      p.rotate(-0.24 * sin2(lift * Math.PI) - 0.09 * sin2(charge * Math.PI));
+      p.drawImage(witchFrame(scene2.color), -66, -162, 150, 164);
+      p.restore();
+      p.translate(sx + dir * 64 * scale2, sy2 - 96 * scale2);
+      p.scale(dir, 1);
+      for (let ring = 0; ring < 2; ring++) {
+        p.save();
+        p.rotate((ring ? 1 : -1) * 18 * t);
+        p.strokeStyle = ring ? mint : gold2;
+        p.lineWidth = u * 0.027;
+        const r = u * charge * (0.37 + 0.19 * ring);
+        p.beginPath();
+        p.arc(0, 0, r, 0, tau2);
+        p.stroke();
+        for (let i = 0; i < 8; i++) {
+          p.rotate(tau2 / 8);
+          star(p, r, 0, 0.064 * u * charge, "white");
+        }
+        p.restore();
+      }
+      if (beam) {
+        const wide = ease((t - 0.34) / 0.16), span = Math.hypot(width, height);
+        p.save();
+        p.rotate(0.13 - 0.22 * beam);
+        for (const [size, color] of [[1, "#ae8eff"], [0.8, mint], [0.62, "#fff7bd"], [0.51, "white"]]) {
+          const r = (u * 0.49 * beam + span * wide) * size;
+          p.fillStyle = color;
+          p.beginPath();
+          p.moveTo(-wide * span, 0);
+          p.lineTo(0, -r * 0.58);
+          p.lineTo(beam * span, -r);
+          p.lineTo(beam * span, r);
+          p.lineTo(0, r * 0.58);
+          p.closePath();
+          p.fill();
+        }
+        p.restore();
+      }
+      const flare = u * (0.1 + charge * 0.2 + beam * 0.45);
+      for (let i = 1; i <= 8; i++) {
+        const r = flare * i / 8;
+        p.fillStyle = "white";
+        p.fillRect(-r, -flare / (i + 1), r * 2, 2 * flare / (i + 1));
+        p.fillRect(-flare / (i + 1), -r, 2 * flare / (i + 1), r * 2);
+      }
+    } else {
+      const fade = 1 - ease((t - 0.84) / 0.16);
+      p.globalAlpha = fade * 0.24;
+      p.fillStyle = "#b292ff";
+      p.fillRect(0, 0, width, height);
+      for (let i = 0; i < 85; i++) {
+        const f = (i * 0.71 + t * 2.8) % 1;
+        p.globalAlpha = fade * sin2(Math.PI * f);
+        star(p, width * (i * 0.618 % 1), height * (1 - f), u * (0.045 + i % 4 * 0.019), [gold2, violet, mint, pink2, "white"][i % 5]);
+      }
+    }
+    p.restore();
+  }
+
   // surprises.mjs
   function newTimers() {
     return { idle: 0, drowsy: null };
@@ -1059,8 +1344,9 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     timers2.idle = 0;
   }
   var roundOf = (game2, thinking = false) => Math.ceil((game2.history.length + Number(thinking)) / 2);
+  var isSurprise = (m) => m.cat || m.events?.length || m.promotion === "w";
   function gap(game2) {
-    return game2.history.length - 1 - game2.history.findLastIndex((m) => m.cat || m.events?.length);
+    return game2.history.length - 1 - game2.history.findLastIndex(isSurprise);
   }
   function timedEvent(timers2, game2, dt, thinking) {
     if (!thinking || timers2.idle >= 90) return;
@@ -1079,8 +1365,9 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     if (timers2.drowsy && !game2.position.sleep && !game2.inCheck()) return "sleep";
     if (since < 5 && Math.random() >= 1 / (6 - since)) return;
     if (game2.inCheck()) return "cat";
-    const recent = game2.history.filter((m) => m.cat || m.events?.length);
+    const recent = game2.history.filter(isSurprise);
     const seen = (kind, n) => recent.slice(-n).some((m) => m.events?.some((e) => e.kind === kind));
+    if (recent.length > 1 && !seen("cow", 2) && Math.random() < (game2.position.blocked.length ? 0.15 : 0.06)) return "cow";
     if (game2.position.blocked.length < 3) {
       if (!recent.length) return Math.random() < 0.5 ? "cat" : "dog";
       if (!game2.position.blocked.length || !seen("dog", 2) && (!seen("dog", 3) || Math.random() < 0.5)) return "dog";
@@ -1099,6 +1386,10 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
         const [s] = list.splice(Math.floor(Math.random() * list.length), 1);
         if (game2.canEvent(kind, s)) return s;
       }
+    }
+    if (kind === "cow") {
+      const messes = game2.position.blocked;
+      return choose2([...messes]) || choose2([..."34562718"].map((r) => "d" + r).filter((s) => !messes.some((m) => m[1] === s[1])));
     }
     if (kind === "return" || kind === "dog") {
       if (kind === "dog") {
@@ -1124,7 +1415,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     const white3 = Math.random() < (lead > 0 ? 0.7 : lead < 0 ? 0.3 : 0.5);
     return choose2(sides[white3 ? "w" : "b"]) || choose2(sides[white3 ? "b" : "w"]);
   }
-  var duration = { dog: 4.4, ufo: 3.9, sleep: 1.7, cat: 2.7, dragon: 3.2, return: 3.2, mate: 3.7 };
+  var duration = { dog: 4.4, cow: 5.6, witch: 4.8, ufo: 3.9, sleep: 1.7, cat: 2.7, dragon: 3.2, return: 3.2, mate: 3.7 };
   var direction = () => Math.random() < 0.5 ? -1 : 1;
   var scene = (kind, square, start2, dir = direction()) => ({ kind, square, start: start2, dir, duration: duration[kind] });
   function catRun(board, move, sleep, dir = direction()) {
@@ -1147,18 +1438,18 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
   }
 
   // dragon.mjs
-  var { sin: sin2, cos: cos2, PI: PI2 } = Math;
+  var { sin: sin3, cos: cos3, PI: PI2 } = Math;
   var lime = "#7fd927";
   var jade = "#07bc7d";
   var teal = "#059970";
-  var gold2 = "#ffea00";
+  var gold3 = "#ffea00";
   var rose = "#ff478d";
   var tangerine = "#ff8618";
-  var ink2 = "#252042";
-  var clamp3 = (f) => Math.min(1, Math.max(0, f));
+  var ink3 = "#252042";
+  var clamp4 = (f) => Math.min(1, Math.max(0, f));
   var mix = (a, b, f) => a + (b - a) * f;
   function smooth2(f) {
-    f = clamp3(f);
+    f = clamp4(f);
     return f * f * (3 - 2 * f);
   }
   function brush(color, w, x, y, ...points) {
@@ -1204,19 +1495,19 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     p.quadraticCurveTo(-18, -13, 0, 0);
     paint(far ? "#df3486" : rose);
     brush(tangerine, 6, 0, 0, -19, -79, -80, -74);
-    brush(gold2, 3, -4, -4, -23, -74, -79, -74);
+    brush(gold3, 3, -4, -4, -23, -74, -79, -74);
     brush("#ffa24a", 3, -7, -7, -24, -56, -74, -36);
     brush("#ffa24a", 3, -7, -7, -27, -40, -54, -14);
     brush("#ffa24a", 3, -7, -7, -25, -17, -31, 0);
-    dot(gold2, -80, -74, 4);
+    dot(gold3, -80, -74, 4);
     p.restore();
   }
   function dragon(phase, grab) {
-    const flap = sin2(phase), tail = sin2(phase * 0.52);
+    const flap = sin3(phase), tail = sin3(phase * 0.52);
     p.save();
     p.translate(-24, 1);
     for (let i = 0; i < 5; i++) {
-      p.rotate(0.22 * sin2(phase * 0.48 - i * 0.88) - 0.02);
+      p.rotate(0.22 * sin3(phase * 0.48 - i * 0.88) - 0.02);
       const w = 22 - i * 3.6;
       brush(jade, w, 0, 0, -20, 0);
       brush("#8fdf2b", w * 0.59, 0, -w * 0.22, -20, -w * 0.2);
@@ -1229,12 +1520,12 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     p.quadraticCurveTo(-8, 15, 4, 7);
     p.lineTo(-1, 0);
     paint(rose);
-    brush(gold2, 3, -4, 0, -14, 0);
+    brush(gold3, 3, -4, 0, -14, 0);
     p.restore();
-    wing(sin2(phase + 0.43), true);
+    wing(sin3(phase + 0.43), true);
     for (const [x, y] of [[-32, -11], [-9, -20], [16, -29], [26, -38]]) {
       brush(tangerine, 11, x, y, x - 9, y - 10);
-      brush(gold2, 4, x - 5, y - 1, x - 11, y - 10);
+      brush(gold3, 4, x - 5, y - 1, x - 11, y - 10);
     }
     p.beginPath();
     p.moveTo(-43, 0);
@@ -1246,7 +1537,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     p.moveTo(-23, 13);
     p.quadraticCurveTo(19, 17, 32, -23);
     p.bezierCurveTo(56, -21, 25, 53, -23, 13);
-    paint(gold2);
+    paint(gold3);
     for (let i = 0; i < 3; i++) brush(tangerine, 3, 6 + i * 12, 10 - i * 6, 8 + i * 12, 17 - i * 5, 15 + i * 10, 20 - i * 7);
     for (const x of [-36, -27, -17]) dot(lime, x, 3 + tail, 3);
     wing(flap, false);
@@ -1254,8 +1545,8 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     p.translate(45, -32 + 2 * flap);
     p.rotate(0.23 * grab + 0.084 * tail);
     brush(tangerine, 10, -7, -18, -19, -34, -28, -36);
-    brush(gold2, 5, -10, -18, -24, -35, -29, -37);
-    brush(gold2, 9, 7, -20, 1, -37);
+    brush(gold3, 5, -10, -18, -24, -35, -29, -37);
+    brush(gold3, 9, 7, -20, 1, -37);
     brush(jade, 12, -14, -11, -36, -24);
     brush(rose, 5, -14, -11, -30, -19);
     p.beginPath();
@@ -1266,12 +1557,12 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     paint(lime);
     dot("#bdec36", 27, 8, 20, 13);
     for (let x of [26, 38]) dot(teal, x, 4, 2.5, 3.5, -0.4);
-    brush(ink2, 3, 6, 11, 19, 21, 37, 14);
+    brush(ink3, 3, 6, 11, 19, 21, 37, 14);
     brush("#fffce6", 5, 16, 16, 17, 21);
     dot(rose, -8, 7, 7, 4, -0.2);
-    if (sin2(phase * 0.34) > 0.955) brush(ink2, 3, -2, -5, 4, -11, 9, -5);
+    if (sin3(phase * 0.34) > 0.955) brush(ink3, 3, -2, -5, 4, -11, 9, -5);
     else {
-      dot(ink2, 4, -7, 4, 5.5);
+      dot(ink3, 4, -7, 4, 5.5);
       dot("#fff", 5, -9, 1.6);
     }
     p.restore();
@@ -1280,8 +1571,8 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     const back = kind === "return", s = back ? 1 - t : t, heading = back ? -dir : dir;
     const u = q.u, h = sizeOf(q.type || "n", 1).h;
     const approach = smooth2(1 - s / 0.39), lift = smooth2((s - 0.42) / 0.24);
-    const exit = clamp3((s - 0.56) / 0.44) ** 1.47, grip = smooth2((s - 0.34) / 0.08);
-    const phase = 16 * PI2 * t, flutter = sin2(phase - 0.9);
+    const exit = clamp4((s - 0.56) / 0.44) ** 1.47, grip = smooth2((s - 0.34) / 0.08);
+    const phase = 16 * PI2 * t, flutter = sin3(phase - 0.9);
     const start2 = heading > 0 ? -1.7 * u : width + 1.7 * u;
     const bank = smooth2((1.34 + h - q.y / u) / 0.56), side = q.x < width / 2 ? 1 : -1;
     const perch = q.x + side * 0.84 * bank * u;
@@ -1291,11 +1582,11 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     const x = mix(mix(mix(perch, start2, approach), cruise, lift), width - start2, exit);
     const y = mix(Math.max((1.23 - 0.15 * bank) * u, q.y - (h + 0.27) * u), pass, approach + lift) + (0.047 * flutter - climb + 0.65 * bank * lift) * u;
     const scale2 = 1 - 0.13 * bank * (1 - lift) + 0.08 * lift;
-    const tilt = dir * 0.24 * sin2(phase * 0.46) * lift;
-    const px = mix(q.x, x, lift) - u * h * sin2(tilt);
+    const tilt = dir * 0.24 * sin3(phase * 0.46) * lift;
+    const px = mix(q.x, x, lift) - u * h * sin3(tilt);
     const py = mix(q.y, pass + (h + 0.27 + 0.047 * flutter - climb + 0.65 * bank) * u, lift);
-    const pointX = px + u * (h - 0.12) * sin2(tilt);
-    const pointY = py - u * (h - 0.12) * cos2(tilt);
+    const pointX = px + u * (h - 0.12) * sin3(tilt);
+    const pointY = py - u * (h - 0.12) * cos3(tilt);
     p.save();
     p.lineCap = p.lineJoin = "round";
     dot("#20214739", x, q.y, 0.55 * u, 0.089 * u);
@@ -1314,20 +1605,20 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       const bend = (shoulder + toeX) * 0.5 + leg * u * 0.11;
       brush(jade, u * 0.115, shoulder, y + 0.117 * u, bend, y + 0.27 * u, toeX, toeY);
       dot(lime, toeX, toeY, 0.094 * u, 0.071 * u);
-      for (const n of [-1, 1]) dot(gold2, toeX + n * 0.039 * u, toeY + 0.043 * u, 0.028 * u, 0.048 * u, -leg * 0.28);
+      for (const n of [-1, 1]) dot(gold3, toeX + n * 0.039 * u, toeY + 0.043 * u, 0.028 * u, 0.048 * u, -leg * 0.28);
     }
     const puff = (t - (back ? 0.58 : 0.42)) / 0.11;
     if (puff > 0 && puff < 1) for (const side2 of [-1, 1]) for (let i = 0; i < 3; i++) {
       const dx = side2 * (0.34 + 0.33 * puff) * u, dy = (i - 1) * (0.19 + 0.22 * puff) * u;
       const y2 = q.y - (back ? 0.12 : h - 0.12) * u;
-      brush([gold2, rose, "#fffde5"][i], 0.056 * u * (1 - puff), q.x + dx, y2 + dy, q.x + 1.19 * dx, y2 + 1.19 * dy);
+      brush([gold3, rose, "#fffde5"][i], 0.056 * u * (1 - puff), q.x + dx, y2 + dy, q.x + 1.19 * dx, y2 + 1.19 * dy);
     }
     p.restore();
   }
 
   // finale.mjs
-  var { sin: sin3, cos: cos3, PI: PI3 } = Math;
-  var clamp4 = (x) => Math.max(0, Math.min(1, x));
+  var { sin: sin4, cos: cos4, PI: PI3 } = Math;
+  var clamp5 = (x) => Math.max(0, Math.min(1, x));
   var inks = ["#ff4385", "#ffe612", "#378bfd", "#28b88c", "#ff8524"];
   function crown(x, y, unit) {
     const rows = ["1001001", "1101011", "1111111", "1111111", "0000000", "1111111"];
@@ -1344,21 +1635,21 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       const phase = 1.27 * t - i % 3 * 0.065 - 0.09 * (i % 7) / 7;
       if (phase <= 0 || phase > 1) continue;
       const vy = 0.68 + i * 73 % 89 / 78;
-      const x = width * 0.5 + side * (Math.min(width * 0.48, u * 4.5) - phase * u * (1.8 + i * 13 % 67 * 0.125)) + u * 0.12 * sin3(22 * phase + i);
+      const x = width * 0.5 + side * (Math.min(width * 0.48, u * 4.5) - phase * u * (1.8 + i * 13 % 67 * 0.125)) + u * 0.12 * sin4(22 * phase + i);
       const y = q.y + u * (1.2 - 7 * vy * phase + 12 * phase * phase);
       p.save();
       p.translate(x, y);
       p.rotate(i + phase * 11);
       p.fillStyle = inks[i % 5];
-      p.fillRect(-0.034 * u, -0.08 * u, 0.068 * u * sign * cos3(31 * phase + i), 0.16 * u);
+      p.fillRect(-0.034 * u, -0.08 * u, 0.068 * u * sign * cos4(31 * phase + i), 0.16 * u);
       p.restore();
     }
-    const f = clamp4((t - 0.12) / 0.16), out = clamp4((1 - t) / 0.1);
+    const f = clamp5((t - 0.12) / 0.16), out = clamp5((1 - t) / 0.1);
     if (f > 0) {
       p.translate(width / 2, q.y - u * 0.05);
-      const scale2 = Math.min(u * 1.06, width / 8.35) * (f + 0.21 * sin3(PI3 * f)) * out;
+      const scale2 = Math.min(u * 1.06, width / 8.35) * (f + 0.21 * sin4(PI3 * f)) * out;
       p.scale(scale2, scale2);
-      const ink4 = "#211b3f", cream2 = "#fffbea";
+      const ink5 = "#211b3f", cream2 = "#fffbea";
       const accent = team === "w" ? "#ff4385" : "#237ff7";
       const box = (x, y, w, h, c) => {
         p.fillStyle = c;
@@ -1369,15 +1660,15 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
         p.scale(s, 1);
         for (let i = 0; i < 12; i++) {
           const k = Math.abs(i - 5.5) * 0.046;
-          box(2.53, -0.25 + 0.082 * i, 1.02 + k, 0.088, ink4);
+          box(2.53, -0.25 + 0.082 * i, 1.02 + k, 0.088, ink5);
           if (i && i !== 11) box(2.53, -0.25 + 0.082 * i, 0.91 + k, 0.088, accent);
         }
-        box(2.72, 0.47, 0.39, 0.154, ink4);
+        box(2.72, 0.47, 0.39, 0.154, ink5);
         p.restore();
       }
-      box(-3.16, -0.737, 6.32, 1.31, ink4);
+      box(-3.16, -0.737, 6.32, 1.31, ink5);
       box(-3.08, -0.667, 6.16, 1.15, cream2);
-      box(-3.01, -0.596, 6.02, 1.01, ink4);
+      box(-3.01, -0.596, 6.02, 1.01, ink5);
       const title = "CHECKMATE!";
       p.textAlign = "center";
       p.textBaseline = "alphabetic";
@@ -1385,28 +1676,28 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       p.scale(0.01, 0.01);
       p.font = "60px Bit,monospace";
       for (let i = 0; i < title.length; i++) {
-        const wave2 = clamp4((t - 0.16 - i * 0.02) / 0.12);
-        const y = 14 - 15 * sin3(PI3 * wave2), x = (i - 4.5) * 44.5;
+        const wave2 = clamp5((t - 0.16 - i * 0.02) / 0.12);
+        const y = 14 - 15 * sin4(PI3 * wave2), x = (i - 4.5) * 44.5;
         p.fillStyle = accent;
         p.fillText(title[i], x + 3, y + 4);
         p.fillStyle = cream2;
         p.fillText(title[i], x, y);
       }
       p.restore();
-      for (const s of [-1, 1]) crown(2.59 * s, -0.1 + 0.045 * sin3(23 * t + s), 0.078);
+      for (const s of [-1, 1]) crown(2.59 * s, -0.1 + 0.045 * sin4(23 * t + s), 0.078);
     }
     p.restore();
   }
 
   // render.mjs
-  var ink3 = "#0d0a13";
+  var ink4 = "#0d0a13";
   var white2 = "#fff";
   var yellow = "#ffeb00";
-  var pink2 = "#ff3986";
+  var pink3 = "#ff3986";
   var blue2 = "#1465d4";
   var pi = Math.PI;
-  var clamp5 = (t) => Math.max(0, Math.min(1, t));
-  var ease = (t) => t * t * (3 - 2 * t);
+  var clamp6 = (t) => Math.max(0, Math.min(1, t));
+  var ease2 = (t) => t * t * (3 - 2 * t);
   var lerp = (a, b, t) => a + (b - a) * t;
   var faces = { p: [0.52, 0.341, 0.177], r: [0.51, 0.5, 0.195], b: [0.54, 0.637, 0.12], n: [0.36, 0.27, 0.13], q: [0.51, 0.561, 0.15], k: [0.5, 0.59, 0.13] };
   var hits = [];
@@ -1434,12 +1725,12 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     p.fillRect(x - size * 0.5, y - size * 2.5, size, size * 5);
     p.fillRect(x - size * 1.25, y - size * 1.25, size * 2.5, size * 2.5);
   }
-  function eyes(type, w, h, mood, look, up, ink4) {
+  function eyes(type, w, h, mood, look, up, ink5) {
     const [a, b, r] = faces[type], gap2 = Math.round(r * w), x = w * (a - 0.5), y = h * (b - 1);
     const dot2 = Math.max(1, Math.round(w / 31));
     p.save();
     p.translate(x, y);
-    const draw2 = (a2, b2, c, d2, col = ink4) => {
+    const draw2 = (a2, b2, c, d2, col = ink5) => {
       p.fillStyle = col;
       p.fillRect(Math.round(a2), Math.round(b2), c * dot2, d2 * dot2);
     };
@@ -1489,7 +1780,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
           draw2(u + i * dot2, v - i * dot2, 1, 1);
         }
       } else if (mood === "scared") {
-        oval2(u, v, dot2 * 2.1, dot2 * 3, white2, ink4, dot2);
+        oval2(u, v, dot2 * 2.1, dot2 * 3, white2, ink5, dot2);
         draw2(u - dot2, v - dot2, 2, 3);
         draw2(u + dot2, v + dot2 * 3, 1, 2, "#20caff");
       } else {
@@ -1500,7 +1791,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
         } else draw2(u - dot2, v - 2 * dot2, 1, 1, white2);
       }
     }
-    if (mood === "scared" && type !== "n") oval2(0, 3 * dot2, 1.4 * dot2, 2 * dot2, ink4);
+    if (mood === "scared" && type !== "n") oval2(0, 3 * dot2, 1.4 * dot2, 2 * dot2, ink5);
     if (mood === "disgust" || mood === "rebuff") {
       if (type === "n") p.translate(-w * 0.17, h * 0.087);
       if (mood === "disgust") {
@@ -1514,15 +1805,15 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     p.restore();
   }
   function stand(x, y, u, color) {
-    const c = color === "w" ? white2 : ink3, edge = color === "w" ? ink3 : white2;
+    const c = color === "w" ? white2 : ink4, edge = color === "w" ? ink4 : white2;
     const r = 0.286 * u, ry = 0.061 * u, b = Math.max(1, u * 0.016);
-    oval2(x, y + u * 0.018, r + b, ry + b, ink3, white2, b * 0.9);
-    oval2(x, y, r, ry, c, ink3, b);
+    oval2(x, y + u * 0.018, r + b, ry + b, ink4, white2, b * 0.9);
+    oval2(x, y, r, ry, c, ink4, b);
     p.fillStyle = edge;
     for (const s of [-1, 1]) p.fillRect(x + s * r * 0.62 - u * 0.028, y + u * 0.016, u * 0.056, b);
   }
   function place2(a) {
-    const z = a.z + (a.z > 0 ? 0.33 : -0.24) * clamp5(Math.abs(a.z) - 2.5);
+    const z = a.z + (a.z > 0 ? 0.33 : -0.24) * clamp6(Math.abs(a.z) - 2.5);
     return project(a.x, z);
   }
   function drawLegs(u, color, look, walk, step, spectator) {
@@ -1597,7 +1888,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     p.rotate(offset / h);
     p.translate(0, h * (1 - joint));
     p.drawImage(im, 0, 0, im.width, srcH, -w / 2, -h, w, h * joint + 0.6);
-    if (mode2 && !profile) eyes(type, w, h, mode2, look * dir, up, a.spectator ? color === "w" ? "#775305" : "#074a88" : ink3);
+    if (mode2 && !profile) eyes(type, w, h, mode2, look * dir, up, a.spectator ? color === "w" ? "#775305" : "#074a88" : ink4);
     p.restore();
     p.restore();
   }
@@ -1607,7 +1898,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     const incoming = arrival > 0 ? lost?.color || (move.color === "b" ? "w" : "b") : "";
     const added = lost?.type || move?.captured;
     const middle = project(0, 0);
-    const flip2 = state.march ? clamp5((now - state.march.start) / marchTime) : 0;
+    const flip2 = state.march ? clamp6((now - state.march.start) / marchTime) : 0;
     for (const color of ["w", "b"]) {
       const team = state.bench[color];
       const count = team.length + Number(incoming === color);
@@ -1619,10 +1910,10 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
         const type = team[i] || added;
         const end = seats[i];
         const { u, side, y } = end;
-        const arrive = i === team.length ? clamp5(arrival / 1.03) : 1;
-        const f = Math.min(arrive, clamp5((Math.abs(2 * flip2 - 1) - 0.06) * 1.18));
+        const arrive = i === team.length ? clamp6(arrival / 1.03) : 1;
+        const f = Math.min(arrive, clamp6((Math.abs(2 * flip2 - 1) - 0.06) * 1.18));
         const outer = flip2 ? end.x + side * (walkOff + u * 0.55) : side < 0 ? -u * 0.6 : width + u * 0.6;
-        const x = lerp(outer, end.x, lerp(f, ease(f), 0.36));
+        const x = lerp(outer, end.x, lerp(f, ease2(f), 0.36));
         const walking = f < 1, phase = now * 3 + i * 1.8 + side;
         const dx = (focus || middle).x - x, dy = (focus || middle).y - y;
         const look = f < 1 ? flip2 > 0 && flip2 < 0.5 ? side : -side : Math.sign(dx);
@@ -1690,11 +1981,11 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     canvas2.height = 26;
     const ctx = canvas2.getContext("2d");
     ctx.translate(11, 11);
-    const r = (x, y, w, h, c = ink3) => {
+    const r = (x, y, w, h, c = ink4) => {
       ctx.fillStyle = c;
       ctx.fillRect(x, y, w, h);
     };
-    for (const [s, c] of [[1, ink3], [0, white2]]) {
+    for (const [s, c] of [[1, ink4], [0, white2]]) {
       r(-10 - s, -7 - s, 20 + s * 2, 14 + s * 2, c);
       r(-8 - s, -9 - s, 16 + s * 2, 18 + s * 2, c);
       r(-6 - s, -10 - s, 12 + s * 2, 20 + s * 2, c);
@@ -1718,7 +2009,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       r(5, -8, 2, 4, "#00a1f8");
       r(4, -6, 4, 2, "#00a1f8");
     } else if (mode2 === "heart") {
-      for (const [i, b] of [4, 6, 6, 6, 5, 4, 3, 2, 1].entries()) r(-b, i - 4, b * 2, 1, pink2);
+      for (const [i, b] of [4, 6, 6, 6, 5, 4, 3, 2, 1].entries()) r(-b, i - 4, b * 2, 1, pink3);
       r(-1, -4, 2, 1, white2);
       r(-4, -3, 2, 1, white2);
     } else {
@@ -1750,7 +2041,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       }
       if (afraid) {
         r(-2, 1, 4, 4);
-        r(-1, 4, 2, 1, pink2);
+        r(-1, 4, 2, 1, pink3);
         r(6, -6, 2, 4, blue2);
       } else if (happy) {
         r(-3, 1, 6, 2);
@@ -1772,25 +2063,25 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       const angle = i * 2.4, r = (0.35 + t * (0.44 + i % 4 * 0.09)) * q.u;
       const x = q.x + Math.cos(angle) * r, y = q.y - q.u * 0.31 + Math.sin(angle) * r * 0.63 - q.u * 0.3 * Math.sin(t * pi);
       const v = (1 - t) * q.u;
-      if (i % 2) mark(x, y, 0.039 * v, [pink2, ink3, yellow, blue2][(i >> 1) % 4]);
-      else oval2(x, y, 0.16 * v, 0.138 * v, white2, ink3, Math.max(0.6, v * 0.02));
+      if (i % 2) mark(x, y, 0.039 * v, [pink3, ink4, yellow, blue2][(i >> 1) % 4]);
+      else oval2(x, y, 0.16 * v, 0.138 * v, white2, ink4, Math.max(0.6, v * 0.02));
     }
   }
   function showTiles(state, moves, cap) {
     const { selected, hover, previous, check } = state;
     if (previous) for (const s of [previous.from, previous.to]) tile(s, "#ffde0036");
-    if (check) tile(check, "#ff487e88", pink2, 2, 0.03);
-    if (selected) tile(selected, "#ffdf0069", ink3, 2.5, 0.046);
+    if (check) tile(check, "#ff487e88", pink3, 2, 0.03);
+    if (selected) tile(selected, "#ffdf0069", ink4, 2.5, 0.046);
     for (const m of moves) {
       const q = center(m.to), r = 0.097 * q.u;
       if (m.captured) {
-        tile(m.to, "#ff348148", pink2, Math.max(2, r * 0.42), 0.05);
+        tile(m.to, "#ff348148", pink3, Math.max(2, r * 0.42), 0.05);
       } else {
-        oval2(q.x, q.y, r * 1.31, r, white2, ink3, r * 0.21);
-        oval2(q.x, q.y, r * 0.8, r * 0.574, m.to === hover ? pink2 : ink3);
+        oval2(q.x, q.y, r * 1.31, r, white2, ink4, r * 0.21);
+        oval2(q.x, q.y, r * 0.8, r * 0.574, m.to === hover ? pink3 : ink4);
       }
     }
-    if (hover && !state.action) tile(hover, "#ffed001f", hover === cap?.to ? pink2 : blue2, Math.max(2, center(hover).u * 0.033), 0.039);
+    if (hover && !state.action) tile(hover, "#ffed001f", hover === cap?.to ? pink3 : blue2, Math.max(2, center(hover).u * 0.033), 0.039);
   }
   function animateMove(move, now) {
     const from = at(move.from), to = at(move.to);
@@ -1801,8 +2092,8 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     return { move, from, to, wind, travel, duration: Math.max(move.cat ? duration.cat : 0, wind + travel + finish), start: now, steps: Math.max(2, Math.round(dist) * 2), last: 0 };
   }
   function journey(an, t) {
-    const phase = clamp5((t - an.wind) / an.travel);
-    const f = lerp(phase, ease(phase), 0.37);
+    const phase = clamp6((t - an.wind) / an.travel);
+    const f = lerp(phase, ease2(phase), 0.37);
     const x = lerp(an.from.x, an.to.x, f), z = lerp(an.from.z, an.to.z, f);
     return { x, z, f, phase, after: t - an.wind - an.travel };
   }
@@ -1833,7 +2124,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     a.profile = false;
     a.look = -dir;
     if (distance > 0) {
-      const fear = clamp5((3.3 - distance) * 1.6);
+      const fear = clamp6((3.3 - distance) * 1.6);
       a.mode = "scared";
       a.up = 0;
       a.shake = 0.044 * Math.sin(elapsed * 69) * fear;
@@ -1841,15 +2132,15 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       a.lift = (0.06 + 0.06 * Math.sin(elapsed * 28)) * fear;
       if (hit && distance < 2.85) a.emoji = "scared";
     } else if (!hit) {
-      const jump = clamp5(-distance / 2.4);
+      const jump = clamp6(-distance / 2.4);
       a.lift = 0.34 * Math.sin(pi * jump);
       a.lean = -dir * 0.25 * Math.sin(2 * pi * jump);
       a.look = dir;
       a.mode = jump < 0.8 ? "scared" : "watch";
     } else {
-      const fall = ease(clamp5(-distance / 1.08));
-      const rise = clamp5((after2 - 0.045 * (3.5 + a.x * dir)) / 0.43);
-      const down = fall * (1 - ease(rise));
+      const fall = ease2(clamp6(-distance / 1.08));
+      const rise = clamp6((after2 - 0.045 * (3.5 + a.x * dir)) / 0.43);
+      const down = fall * (1 - ease2(rise));
       a.mode = rise > 0.42 ? "happy" : "dizzy";
       a.lean = dir * (1.46 * down - 0.26 * Math.sin(pi * rise));
       a.lift = 0.17 * down + 0.21 * Math.sin(pi * fall) + 0.28 * Math.sin(pi * rise);
@@ -1858,7 +2149,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     }
   }
   function draw(state, now) {
-    const scene2 = state.scene, progress = scene2 ? clamp5((now - scene2.start) / scene2.duration) : 0;
+    const scene2 = state.scene, progress = scene2 ? clamp6((now - scene2.start) / scene2.duration) : 0;
     const lost = scene2?.kind === "ufo" ? state.board[scene2.square] : null;
     const ride = scene2?.kind === "dragon" || scene2?.kind === "return";
     const beaten = scene2?.kind === "mate" ? state.board[scene2.square].color : null;
@@ -1867,13 +2158,15 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     const { action: an, selected, board, hover, check } = state, m = an?.move;
     const elapsed = an ? now - an.start : 0, path = an ? journey(an, elapsed) : null;
     const cat = m?.cat && elapsed < duration.cat ? catPath(m.cat, place2(at("a" + m.cat.rank)), elapsed) : null;
+    const cow = scene2?.kind === "cow" ? cowPath(scene2, now) : null;
+    const magic = scene2?.kind === "witch";
     const options = state.options;
     const cap = options.find((x) => x.captured && x.to === hover) || options.find((x) => x.captured);
     const threat = m?.captureSquare || cap?.captureSquare;
-    const focus = cat?.t < 1 ? cat : path ? project(path.x, path.z) : scene2 ? center(scene2.square) : selected ? center(selected) : null;
+    const focus = cow || (cat?.t < 1 ? cat : path ? project(path.x, path.z) : scene2 ? center(scene2.square) : selected ? center(selected) : null);
     if (!state.march) showTiles(state, options, cap);
     const messes = state.blocked || [];
-    const visible = scene2?.kind === "dog" && progress >= 0.58 ? [...messes, scene2.square] : messes;
+    const visible = cow ? messes.filter((s) => !cow.eaten.includes(s)) : scene2?.kind === "dog" && progress >= 0.58 ? [...messes, scene2.square] : messes;
     for (const square of visible) drawPoop(square, now);
     const smells = visible.map(at);
     const nap = scene2?.kind === "sleep" ? scene2.square : state.sleep?.square;
@@ -1889,7 +2182,21 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       const lookAt = focus && !ready && !mover ? focus : null;
       const smell = smells.find((q) => Math.max(Math.abs(a.x - q.x), Math.abs(a.z - q.z)) === 1);
       const rebuff = state.rebuff?.square === square ? now - state.rebuff.start : Infinity;
-      if (beaten) {
+      if (magic) {
+        if (progress < 0.5) {
+          a.mode = "scared";
+          a.look = Math.sign(focus.x - center(square).x);
+          a.shake = 0.04 * Math.sin(now * 45) * clamp6(progress * 3);
+          a.lift = type === "k" ? 0 : 0.27 * ease2(clamp6((progress - 0.26) * 5));
+        } else if (type !== "k") {
+          const rise = clamp6((progress - 0.695 - 0.011 * (a.x + 3.5)) / 0.17);
+          a.zoom = 0.16 + 0.84 * ease2(rise) + 0.35 * Math.sin(pi * rise);
+          a.lift = 0.41 * Math.sin(pi * rise);
+          a.lean = 0.32 * Math.sin(2 * pi * rise);
+          a.mode = "happy";
+          if (rise > 0.57 && rise < 0.92) a.emoji = "heart";
+        }
+      } else if (beaten) {
         const step = progress * 16 - (a.x + 3.5) * 0.6;
         if (color !== beaten) {
           a.mode = "happy";
@@ -1898,7 +2205,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
           if (type === "k") a.emoji = "heart";
         } else if (square === scene2.square) {
           a.mode = "dizzy";
-          const fall = ease(clamp5((progress - 0.07) * 4.2));
+          const fall = ease2(clamp6((progress - 0.07) * 4.2));
           a.lean = (a.x > 0 ? -1 : 1) * (1.43 * fall + 0.055 * Math.sin(56 * progress));
           a.shake = 0.06 * Math.sin(98 * progress) * (1 - fall);
           a.lift = 0.16 * Math.sin(fall * pi);
@@ -1943,11 +2250,11 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
           if (type === "b") a.shake = 0.095 * Math.sin(2 * pi * u);
           if (type === "k") a.bob += Math.abs(Math.sin(pi * a.walk)) * 0.052;
         } else if (u === 0) {
-          const wind = Math.sin(clamp5(elapsed / an.wind) * pi);
+          const wind = Math.sin(clamp6(elapsed / an.wind) * pi);
           a.lean = -0.165 * a.look * wind;
           a.bob = -0.066 * wind;
         } else {
-          const bounce = clamp5(path.after / (m.captured ? 0.61 : 0.27));
+          const bounce = clamp6(path.after / (m.captured ? 0.61 : 0.27));
           a.lift = Math.sin(pi * bounce) * (m.captured ? 0.22 : 0.067);
           a.lean = Math.sin(pi * 2 * bounce) * 0.11;
         }
@@ -1957,7 +2264,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
           a.profile = false;
           a.mode = "cool";
           a.emoji = "cool";
-          a.bob = 0.047 * Math.max(0, Math.sin(19 * path.after)) * clamp5(1.2 - path.after);
+          a.bob = 0.047 * Math.max(0, Math.sin(19 * path.after)) * clamp6(1.2 - path.after);
           a.lean = 0.095 * Math.sin(10 * path.after);
         }
       } else if (danger) {
@@ -1968,7 +2275,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
         a.lean = -a.look * 0.132;
         a.bob = 0.035 * (1 + Math.sin(now * 26));
         if (path && path.after > -0.08) {
-          const v = clamp5((path.after + 0.08) / 0.51);
+          const v = clamp6((path.after + 0.08) / 0.51);
           if (v >= 1) continue;
           a.lift = 1.16 * Math.sin(v * pi * 0.833);
           a.spin = v * 7;
@@ -1978,14 +2285,14 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
           a.x += v * 0.6 * (a.look || 1);
         }
       } else if (rebuff < 1.25) {
-        const kick = Math.sin(pi * clamp5(rebuff / 0.22)), shake = Math.sin(rebuff * 39) * clamp5(1 - rebuff / 0.74);
+        const kick = Math.sin(pi * clamp6(rebuff / 0.22)), shake = Math.sin(rebuff * 39) * clamp6(1 - rebuff / 0.74);
         a.mode = a.emoji = "rebuff";
         a.lean = 0.18 * shake;
         a.shake = 0.075 * shake;
         a.lift = 0.19 * kick;
         a.bob = 0.026 * Math.abs(Math.sin(12 * rebuff));
       } else if (square === nap) {
-        const amount = scene2?.kind === "sleep" ? ease(clamp5(progress * 2)) : 1;
+        const amount = scene2?.kind === "sleep" ? ease2(clamp6(progress * 2)) : 1;
         a.mode = amount > 0.3 ? "asleep" : "happy";
         a.lean = amount * (0.31 + 0.054 * Math.cos(now * 2.8)) * (scene2?.kind === "sleep" ? scene2.dir : state.napDir || 1);
         a.bob = amount * (-0.017 + 0.021 * Math.sin(now * 2.8));
@@ -2041,7 +2348,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
           const size = a.q.u * (1 - f);
           const x = a.q.x - (heading.x - origin.x) * (0.05 + f * 0.15);
           const y = a.q.y - (heading.y - origin.y) * (0.05 + f * 0.15) - f * 0.12 * a.q.u;
-          oval2(x, y, 0.078 * size, 0.046 * size, white2, ink3, 0.012 * size);
+          oval2(x, y, 0.078 * size, 0.046 * size, white2, ink4, 0.012 * size);
         }
       }
       person(a);
@@ -2049,12 +2356,12 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
         const { x, y, u } = a.q;
         for (let i = 0; i < 3; i++) {
           const angle = now * 10 + 2 * pi * i / 3;
-          mark(x + u * (a.stars * 0.33 + 0.28 * Math.cos(angle)), y - u * (0.57 + 0.093 * Math.sin(angle)), u * 0.029, [pink2, yellow, blue2][i]);
+          mark(x + u * (a.stars * 0.33 + 0.28 * Math.cos(angle)), y - u * (0.57 + 0.093 * Math.sin(angle)), u * 0.029, [pink3, yellow, blue2][i]);
         }
       }
     }
     for (const a of actors) if (a.nap) snores(a, now);
-    if (path && m.captured && path.after > -0.053 && path.after < 0.49) impact(center(m.captureSquare), clamp5((path.after + 0.053) / 0.54));
+    if (path && m.captured && path.after > -0.053 && path.after < 0.49) impact(center(m.captureSquare), clamp6((path.after + 0.053) / 0.54));
     for (const a of actors) if (a.emoji) {
       if (a.emoji === "disgust" || a.emoji === "rebuff") {
         const angry = a.emoji === "rebuff";
@@ -2098,12 +2405,14 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       for (let i = 0; i < 5; i++) {
         const phase = progress * 18 + 2 * pi * i / 5;
         const x = q.x + q.u * (Math.cos(phase) * 0.45 + (q.x > width * 0.5 ? -0.68 : 0.68));
-        mark(x, q.y - q.u * (0.31 + 0.14 * Math.sin(phase)), q.u * 0.033, i % 2 ? pink2 : yellow);
+        mark(x, q.y - q.u * (0.31 + 0.14 * Math.sin(phase)), q.u * 0.033, i % 2 ? pink3 : yellow);
       }
       finale(progress, beaten === "w" ? "b" : "w");
     }
     if (cat) drawCat(cat);
     if (scene2?.kind === "dog") drawDog(scene2.square, progress, scene2.dir);
+    if (cow) drawCow(cow);
+    if (magic) spell(scene2, progress);
     if (ship) {
       const a = actors.find((a2) => a2.victim);
       saucer(ship, (lift, dy, dx) => {
@@ -2125,18 +2434,19 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
   var leftFoot = false;
   var voices = {};
   function voice(name) {
-    const rate = 24e3, tau2 = 2 * Math.PI;
+    const rate = 24e3, tau3 = 2 * Math.PI;
     const [length, volume] = {
       chuckle: [0.7, 0.08],
       neigh: [1.25, 0.07],
       meow: [0.78, 0.085],
+      cow: [1.34, 0.085],
       dragon: [3.2, 0.105]
     }[name];
     const buffer = audio.createBuffer(1, Math.round(rate * length), rate);
     const samples = buffer.getChannelData(0);
     function band(hz, width2) {
       const r = Math.exp(-Math.PI * width2 / rate);
-      const c = r * Math.cos(tau2 * hz / rate), s = r * Math.sin(tau2 * hz / rate);
+      const c = r * Math.cos(tau3 * hz / rate), s = r * Math.sin(tau3 * hz / rate);
       let x = 0, y = 0;
       return (input) => {
         const last2 = x;
@@ -2148,7 +2458,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     const low = band(270, 130), mid = band(560, 155), high = band(1740, 230);
     const air = band(2630, 850), wing2 = band(165, 200);
     const ramp = (t) => Math.min(1, Math.max(0, t));
-    const sin4 = Math.sin;
+    const sin5 = Math.sin;
     let phase = 0, whistle = 0, peak = 1e-3;
     for (let i = 0; i < samples.length; i++) {
       const t = i / rate, noise = 2 * Math.random() - 1;
@@ -2157,33 +2467,38 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
         const first = t < 0.315, v = first ? t : t - 0.315, tail = first ? 0.3 : 0.385;
         const mouth = ramp(v / 0.065) * ramp((tail - v - 0.022) / 0.13);
         const pitch = (first ? 115 : 90) + (first ? 88 : 81) * Math.exp(-((v - 0.093) ** 2) / 38e-4);
-        phase += tau2 * (pitch + 5 * sin4(42 * t) + 4 * sin4(93 * t) + 13 * noise) / rate;
-        const pulse = (Math.tanh(7 * sin4(phase)) + 0.54 * sin4(phase * 2)) * (1 + 0.38 * sin4(phase / 2));
+        phase += tau3 * (pitch + 5 * sin5(42 * t) + 4 * sin5(93 * t) + 13 * noise) / rate;
+        const pulse = (Math.tanh(7 * sin5(phase)) + 0.54 * sin5(phase * 2)) * (1 + 0.38 * sin5(phase / 2));
         const breath = noise * (0.19 + 2 * ramp(1 - v / 0.078));
         const throat = pulse * ramp((v - 0.041) / 0.037) + breath;
         const vowel = mid(throat) + 2.3 * high(throat) + 0.39 * air(breath);
         value2 = ramp(v / 0.03) * ramp((tail - v) / 0.112) * ((1.05 - 0.82 * mouth) * low(throat) + mouth * vowel);
       } else if (name === "neigh") {
-        const tremolo = tau2 * (5 * t + 1.38 * t * t), shake = ramp((t - 0.19) / 0.32);
+        const tremolo = tau3 * (5 * t + 1.38 * t * t), shake = ramp((t - 0.19) / 0.32);
         const climb = ramp(t / 0.155), fall = ramp((t - 0.18) / 0.94);
-        phase += tau2 * (286 + 249 * climb - 337 * fall + shake * 45 * sin4(tremolo) + 14 * noise) / rate;
-        whistle += tau2 * (825 + 502 * climb - 685 * fall + 48 * sin4(tremolo + 0.38) + 21 * noise) / rate;
-        const call = Math.tanh(2.2 * sin4(phase) + 0.27 * sin4(whistle) + 0.21 * noise);
-        const voice2 = 0.4 * call + 1.6 * high(call) + 0.32 * sin4(whistle + 0.71 * sin4(phase)) + 0.37 * air(noise);
-        value2 = voice2 * ramp(t / 0.073) * ramp((length - t) / 0.42) * (1 - shake * (0.44 - 0.44 * sin4(tremolo)));
+        phase += tau3 * (286 + 249 * climb - 337 * fall + shake * 45 * sin5(tremolo) + 14 * noise) / rate;
+        whistle += tau3 * (825 + 502 * climb - 685 * fall + 48 * sin5(tremolo + 0.38) + 21 * noise) / rate;
+        const call = Math.tanh(2.2 * sin5(phase) + 0.27 * sin5(whistle) + 0.21 * noise);
+        const voice2 = 0.4 * call + 1.6 * high(call) + 0.32 * sin5(whistle + 0.71 * sin5(phase)) + 0.37 * air(noise);
+        value2 = voice2 * ramp(t / 0.073) * ramp((length - t) / 0.42) * (1 - shake * (0.44 - 0.44 * sin5(tremolo)));
+      } else if (name === "cow") {
+        const pitch = 95 + 52 * ramp(t / 0.28) - 63 * ramp((t - 0.5) / 0.8) + 3 * sin5(t * 24);
+        phase += tau3 * (pitch + 3 * noise) / rate;
+        const hum = Math.tanh(2 * sin5(phase) + 0.65 * sin5(2 * phase) + 0.1 * noise);
+        value2 = (low(hum) + 0.32 * mid(hum) + 0.15 * hum) * ramp(t / 0.21) * ramp((length - t) / 0.42);
       } else if (name === "meow") {
         const mouth = ramp((t - 0.08) / 0.075) * ramp((0.575 - t) / 0.16);
         const pitch = 410 + 265 * ramp((t - 0.084) / 0.105) - 84 * ramp((t - 0.19) / 0.23) - 253 * ramp((t - 0.375) / 0.24);
-        phase += tau2 * (pitch + 12 * sin4(41 * t) + 5 * sin4(93 * t) + 23 * noise) / rate;
-        const call = Math.tanh(2.2 * sin4(phase) + 1.4 * sin4(phase * 2) + 0.64 * sin4(phase * 3) + 0.26 * noise);
+        phase += tau3 * (pitch + 12 * sin5(41 * t) + 5 * sin5(93 * t) + 23 * noise) / rate;
+        const call = Math.tanh(2.2 * sin5(phase) + 1.4 * sin5(phase * 2) + 0.64 * sin5(phase * 3) + 0.26 * noise);
         const hum = 0.12 * call + 1.6 * mid(call);
-        const vowel = (0.4 * call + 2.35 * high(call) + 1.65 * air(call)) * (1 + 0.08 * sin4(phase / 2));
+        const vowel = (0.4 * call + 2.35 * high(call) + 1.65 * air(call)) * (1 + 0.08 * sin5(phase / 2));
         value2 = ramp(t / 0.075) * ramp((length - t) / 0.34) * ((1 - mouth) * hum + mouth * vowel);
       } else {
-        const flap = (0.5 + 0.5 * sin4(tau2 * 3.1 * t)) ** 3;
-        const swell = sin4(Math.PI * t / length) ** 2;
-        phase += tau2 * (63 + 53 * swell + 6 * sin4(39 * t) + 16 * noise) / rate;
-        const growl = Math.tanh(3 * sin4(phase) + 0.6 * sin4(phase * 0.5) + 0.26 * noise);
+        const flap = (0.5 + 0.5 * sin5(tau3 * 3.1 * t)) ** 3;
+        const swell = sin5(Math.PI * t / length) ** 2;
+        phase += tau3 * (63 + 53 * swell + 6 * sin5(39 * t) + 16 * noise) / rate;
+        const growl = Math.tanh(3 * sin5(phase) + 0.6 * sin5(phase * 0.5) + 0.26 * noise);
         value2 = swell * ((3 * wing2(noise) + mid(noise)) * flap + 0.74 * low(growl) * swell);
       }
       samples[i] = value2;
@@ -2219,6 +2534,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
         case "chuckle":
         case "neigh":
         case "meow":
+        case "cow":
         case "dragon": {
           const actor = audio.createBufferSource();
           actor.buffer = voices[name] ??= voice(name);
@@ -2245,6 +2561,14 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
           }
           break;
         }
+        case "witch":
+          for (const [i, hz] of [392, 494, 587, 784, 988, 1175, 1568].entries()) {
+            note(hz, hz * 1.01, 0.65, 0.043, 0.26 + i * 0.145);
+            note(hz / 2, hz, 0.5, 0.03, 0.34 + i * 0.145, "triangle");
+          }
+          note(146, 1175, 1.3, 0.062, 1.29, "triangle");
+          for (const hz of [392, 494, 587, 988]) note(hz, hz, 1.27, 0.041, 3.39);
+          break;
         case "dog":
           for (let i = 0; i < 6; i++) note(235 + i % 2 * 80, 98, 0.122, 0.049, 0.16 + i * 0.266, "triangle");
           break;
@@ -2316,9 +2640,9 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
   var menu = $("menu");
   var dialog = $("dialog");
   var names2 = { w: "White", b: "Black" };
-  var roles = { p: "Pawn", r: "Rook", n: "Knight", b: "Bishop", q: "Queen", k: "King" };
+  var roles = { p: "Pawn", r: "Rook", n: "Knight", b: "Bishop", q: "Queen", k: "King", w: "Witch" };
   var endings = { stalemate: "Stalemate", insufficient: "Insufficient material", repetition: "Threefold repetition", fifty: "Fifty-move rule" };
-  var S = { hover: "", selected: "", options: [], picked: 0, action: null, check: "", board: {}, previous: null, bench: captures([]), march: null };
+  var S = { hover: "", selected: "", options: [], picked: 0, action: null, check: "", board: {}, previous: null, bench: { w: [], b: [] }, march: null };
   var time = () => performance.now() / 1e3;
   var game = new Chess();
   var level = "Normal";
@@ -2398,7 +2722,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     };
     if (!game.history.length) log.textContent = "No moves yet.";
     else row("#", "White", "Black");
-    const entry = (m) => m ? [m.san + (m.cat ? " + cat" : ""), ...(m.events || []).map((e) => ({ ufo: "UFO", sleep: "Nap", dog: "Block", dragon: "Dragon", return: "Drop" })[e.kind] + " " + e.square)].join(" \xB7 ") : "";
+    const entry = (m) => m ? [m.san.replace("=W", "=Witch") + (m.cat ? " + cat" : ""), ...(m.events || []).map((e) => ({ ufo: "UFO", sleep: "Nap", dog: "Block", cow: "Cow", dragon: "Dragon", return: "Drop" })[e.kind] + " " + e.square)].join(" \xB7 ") : "";
     game.history.forEach((m, i) => {
       if (i % 2 === 0) row(1 + i / 2, entry(m), entry(game.history[i + 1]));
     });
@@ -2443,7 +2767,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     S.blocked = g.position.blocked;
     S.sleep = g.position.sleep;
     if (S.sleep) S.napDir = g.history.flatMap((m) => m.events || []).findLast((e) => e.kind === "sleep")?.dir || 1;
-    S.bench = captures(g.history);
+    S.bench = g.position.bench;
     S.previous = g.history.at(-1);
   }
   function sync(announce = false) {
@@ -2546,9 +2870,9 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     if (!move) return;
     select(move.from);
     S.hover = move.to;
-    message(roles[move.piece] + "  " + move.from + "  to  " + move.to);
+    message(roles[move.piece] + "  " + move.from + "  to  " + move.to + (move.promotion ? "  \xB7  " + roles[move.promotion] : ""));
   }
-  function animate(m, done) {
+  function animate(m, done, g = game) {
     $("undo").disabled = $("hint").disabled = true;
     message("");
     clear();
@@ -2557,6 +2881,21 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     S.previous = null;
     S.action = animateMove(m, time());
     finishAction = done;
+    if (m.promotion === "w") finishAction = () => {
+      S.board = { ...S.board };
+      delete S.board[m.from];
+      if (m.captured) {
+        const { color } = S.board[m.to];
+        S.bench = { ...S.bench, [color]: [...S.bench[color], m.captured] };
+        delete S.board[m.to];
+      }
+      startScene("witch", m.to, done);
+      S.scene.color = m.color;
+      S.scene.reveal = () => {
+        showPosition(g);
+        S.previous = null;
+      };
+    };
     soundFX(m.captured ? "scared" : m.piece === "n" ? "jump" : "tap");
   }
   function play(move) {
@@ -2567,7 +2906,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     const kind = moveEvent(timers, game, surprises);
     const square = kind && kind !== "cat" ? eventTarget(game, kind, timers.drowsy) : null;
     if (kind && !square) m.cat = catRun(S.board, m, S.sleep);
-    const wake = S.sleep?.left === 1 && S.sleep.square !== m.captureSquare ? S.sleep.square : null;
+    const wake = m.promotion !== "w" && S.sleep?.left === 1 && S.sleep.square !== m.captureSquare ? S.sleep.square : null;
     animate(m, () => {
       sync(true);
       if (wake && !result) {
@@ -2584,8 +2923,15 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     S.board = before.board;
     S.sleep = before.sleep;
     S.blocked = before.blocked;
-    S.bench = captures(game.history.slice(0, -1));
-    animate(m, () => sync());
+    S.bench = before.bench;
+    const cow = m.events?.find((e) => e.kind === "cow");
+    animate(m, () => {
+      if (!cow) return sync();
+      S.board = game.board;
+      S.bench = game.position.bench;
+      S.sleep = game.position.sleep;
+      startScene("cow", cow.square, () => sync(), null, cow.dir);
+    });
   }
   function demo() {
     const g = new Chess();
@@ -2597,15 +2943,19 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     animate(m, endPreview);
     S.action.duration += 1;
   }
-  function startScene(kind, square, done, piece = S.board[square]) {
+  function startScene(kind, square, done, piece = S.board[square], dir) {
     clear();
     message("");
     cpuAt = 0;
     press = null;
     $("undo").disabled = $("hint").disabled = true;
-    S.scene = scene(kind, square, time());
+    S.scene = scene(kind, square, time(), dir);
     S.scene.piece = piece;
-    $("turn").textContent = { ufo: "UFO!", dog: "Dog on the loose!", sleep: "Nap time", dragon: "Dragon!", return: "Back again!", mate: "Checkmate!" }[kind];
+    if (kind === "cow") {
+      S.scene.stops = S.blocked.filter((s) => s[1] === square[1]).sort((a, b) => S.scene.dir * (center(a).x - center(b).x));
+      S.scene.duration += 1.2 * S.scene.stops.length;
+    }
+    $("turn").textContent = { ufo: "UFO!", dog: "Dog on the loose!", cow: "Cow crossing!", witch: "Witching hour!", sleep: "Nap time", dragon: "Dragon!", return: "Back again!", mate: "Checkmate!" }[kind];
     finishAction = done;
     soundFX(kind === "return" ? "dragon" : kind);
   }
@@ -2616,14 +2966,16 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     const event = game.position.events.at(-1);
     event.round = roundOf(game, thinking);
     const { piece } = event;
+    const cleared = S.blocked.filter((s) => !game.position.blocked.includes(s));
     const label = piece ? names2[piece.color] + " " + roles[piece.type].toLowerCase() : "";
     startScene(kind, square, () => {
       sync(true);
-      if (!result) message({ dog: square + " blocked for this game!", ufo: label + " taken from " + square + "!", sleep: label + " asleep for 3 rounds", dragon: label + " away for 2 rounds", return: label + " back on " + square + "!" }[kind], 2500);
+      if (!result) message({ dog: square + " is blocked!", cow: cleared.length ? "Cow cleared " + cleared.join(", ") + "!" : "Mooo!", ufo: label + " taken from " + square + "!", sleep: label + " asleep for 3 rounds", dragon: label + " away for 2 rounds", return: label + " back on " + square + "!" }[kind], 2500);
     }, piece);
     event.dir = S.scene.dir;
   }
   function endPreview() {
+    $("flash").style.opacity = 0;
     S.action = S.scene = finishAction = null;
     previewing = false;
     message("");
@@ -2644,6 +2996,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
       ["sleep", "f3"],
       "g8f6",
       "f1e2",
+      ["cow", "c4"],
       ["ufo", "d5"],
       "e8g8",
       "e1g1",
@@ -2674,6 +3027,16 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     m.cat = catRun(S.board, m);
     animate(m, next);
   }
+  function watchWitch() {
+    const g = new Chess();
+    for (const step of "b2b4 a7a5 b4a5 b7b5 a5b6 a8a2 b6c7 a2c2 d1c2 b8a6 a1a6 c8a6 c2h7 h8h7".split(" ")) {
+      g.move({ from: step.slice(0, 2), to: step.slice(2) });
+    }
+    previewing = true;
+    showPosition(g);
+    $("turn").textContent = "Witch promotion";
+    animate(g.move({ from: "c7", to: "c8", promotion: "w" }), endPreview, g);
+  }
   function watchMate() {
     const g = new Chess("6rk/pp3ppp/7N/8/8/8/PPPP1PPP/R3K2R w KQ - 0 1");
     previewing = true;
@@ -2694,7 +3057,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
   function choose(square) {
     if (busy() || result || cpu() || dialog.open) return;
     if (S.blocked.includes(square)) {
-      message(square + " is blocked for this game.");
+      message(square + " is blocked.");
       return;
     }
     if (square === S.selected) {
@@ -2704,7 +3067,11 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     const legal2 = S.options.filter((m) => m.to === square);
     if (legal2.length) {
       if (legal2[0].promotion) {
-        panel("Promote pawn", "", legal2.map((m) => [roles[m.promotion], () => play(m), frame(m.promotion, false, m.color)]));
+        panel(
+          "Promote pawn",
+          "<p>The Witch revives every captured piece on both sides. Everyone on the board falls except the kings. The Witch returns to the sidelines as a pawn.</p>",
+          legal2.map((m) => [roles[m.promotion], () => play(m), m.promotion === "w" ? witchFrame(m.color) : frame(m.promotion, false, m.color)])
+        );
       } else play(legal2[0]);
     } else if (game.board[square]?.color === game.turn) select(square);
     else if (game.board[square]) handsOff(square);
@@ -2716,7 +3083,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     return {
       file: [["New game...", newGame, blocked], ["Move history...", history], ["How to play...", help, blocked], ["About...", about, blocked]],
       edit: [["Undo", undo, blocked || !canUndo()], ["Redo", redo, blocked || !replies.length]],
-      move: [["Hint", hint, waiting], ["Replay last move", replay, blocked || !game.history.length], ["Watch a capture", demo, blocked], ["Watch surprises", watchEvents, blocked], ["Watch checkmate", watchMate, blocked], ["Flip sides", flip, blocked]],
+      move: [["Hint", hint, waiting], ["Replay last move", replay, blocked || !game.history.length], ["Watch a capture", demo, blocked], ["Watch surprises", watchEvents, blocked], ["Watch the Witch", watchWitch, blocked], ["Watch checkmate", watchMate, blocked], ["Flip sides", flip, blocked]],
       settings: [
         [flag(view.pitch > 1, "High view"), () => {
           view.pitch = view.pitch > 1 ? 0.768 : 1.31;
@@ -2897,6 +3264,14 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
     const event = S.scene;
     if (event) {
       const phase = (t - event.start) / event.duration;
+      if (event.kind === "witch") {
+        $("flash").style.opacity = whiten(phase);
+        if (phase >= 0.54 && event.reveal) {
+          event.reveal();
+          event.reveal = null;
+          soundFX("wake");
+        }
+      }
       if (event.kind === "dog" && phase >= 0.58 && !event.plop) {
         event.plop = true;
         soundFX("plop");
@@ -2905,7 +3280,7 @@ dialog img{display:block;height:3.2em;margin:0 auto .44em;image-rendering:pixela
         event.beam = true;
         soundFX("beam");
       }
-      if (phase >= 1) {
+      if (phase >= 1 + (previewing && event.kind === "witch" ? 0.25 : 0)) {
         S.scene = null;
         const done = finishAction;
         finishAction = null;
