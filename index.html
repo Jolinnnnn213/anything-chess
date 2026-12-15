@@ -213,8 +213,12 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
   function sideline(bench, { color, type }) {
     return { ...bench, [color]: [...bench[color], type] };
   }
-  var homes = { p: "decfbgah", r: "ah", n: "bg", b: "cf", q: "d" };
-  function castSpell(pos) {
+  var homes = { p: "abcdefgh", r: "ah", n: "bg", b: "cf", q: "d" };
+  function castSpell(pos, seed = 0) {
+    function pick2(pool) {
+      seed = Math.imul(seed, 1664525) + 1013904223 >>> 0;
+      return pool.splice(Math.floor(seed / 2 ** 32 * pool.length), 1)[0];
+    }
     const { cells, bench } = pos;
     pos.bench = { w: [], b: [] };
     pos.rights = "";
@@ -226,14 +230,15 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
       cells[i] = null;
     }
     for (const color of "wb") {
-      const foe = other(color), king2 = kingAt(pos, foe);
+      const foe = other(color), king2 = kingAt(pos, foe), files2 = {};
       for (const type of bench[color]) {
-        const ranks = type === "p" ? "234567" : "12345678";
-        const files2 = new Set(homes[type] + "abcdefgh");
-        placePiece: for (const rank of color === "w" ? ranks : [...ranks].reverse()) {
-          for (const file of files2) {
-            const i = index[file + rank];
-            if (cells[i]) continue;
+        if (!files2[type]?.length) files2[type] = [...homes[type]];
+        const rank = type === "p" ? 2 : 1;
+        const home = index[pick2(files2[type]) + (color === "w" ? rank : 9 - rank)];
+        placePiece: for (const distance of [1, 0, 2, 3, 4, 5, 6, 7]) {
+          const nearby = squares.filter((i) => !cells[i] && (type !== "p" || i >= 16 && i < 112) && Math.max(Math.abs((i >> 4) - (home >> 4)), Math.abs(i % 8 - home % 8)) === distance);
+          while (nearby.length) {
+            const i = pick2(nearby);
             cells[i] = { color, type };
             if (!attacked(cells, king2, foe)) break placePiece;
             cells[i] = null;
@@ -260,7 +265,7 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
       ep: m.piece === "p" && Math.abs(to - from) === 32 ? (from + to) / 2 : void 0,
       half: m.piece === "p" || m.captured ? 0 : pos.half + 1
     };
-    if (m.promotion === "w") castSpell(next);
+    if (m.promotion === "w") castSpell(next, m.spellSeed);
     return next;
   }
   function notation(m, moves) {
@@ -287,6 +292,7 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
   }
   function prepare(pos) {
     pos.legal = legal(pos);
+    for (const m of pos.legal) if (m.promotion === "w") m.spellSeed = Math.floor(Math.random() * 2 ** 32);
     pos.board = {};
     for (const i of squares) if (pos.cells[i]?.color) pos.board[names[i]] = pos.cells[i];
     const ep = pos.legal.some((m) => m.captureSquare && m.captureSquare !== m.to) ? pos.ep : "-";
@@ -376,8 +382,9 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
     move(move) {
       if (!move || this.result()) return null;
       const moves = this.position.legal;
-      const m = moves.find((x) => x.from === move.from && x.to === move.to && (x.promotion === move.promotion || !move.promotion && x.promotion === "q"));
+      let m = moves.find((x) => x.from === move.from && x.to === move.to && (x.promotion === move.promotion || !move.promotion && x.promotion === "q"));
       if (!m) return null;
+      if (m.promotion === "w" && Number.isInteger(move.spellSeed)) m = { ...m, spellSeed: move.spellSeed };
       this.positions.push(prepare(after(this.position, m)));
       const san = notation(m, moves) + (this.inCheck() ? this.position.legal.length ? "+" : "#" : "");
       const played = { ...m, san, bench: this.position.bench };
@@ -875,6 +882,113 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
     p.restore();
   }
 
+  // surprises.mjs
+  function newTimers() {
+    return { idle: 0, drowsy: null };
+  }
+  function nextTurn(timers2) {
+    timers2.idle = 0;
+  }
+  var roundOf = (game2, thinking = false) => Math.ceil((game2.history.length + Number(thinking)) / 2);
+  var isSurprise = (m) => m.cat || m.events?.length || m.promotion === "w";
+  function gap(game2) {
+    return game2.history.length - 1 - game2.history.findLastIndex(isSurprise);
+  }
+  function timedEvent(timers2, game2, dt, thinking) {
+    if (!thinking || timers2.idle >= 90) return;
+    timers2.idle += dt;
+    if (timers2.idle < 90 || game2.result() || Math.random() >= 0.8) return;
+    timers2.drowsy = game2.turn;
+    if (gap(game2) >= 3 && !game2.position.sleep && !game2.position.dragon && !game2.inCheck()) return "sleep";
+  }
+  function moveEvent(timers2, game2, enabled = true) {
+    if (game2.result()) return;
+    if (game2.position.dragon) return game2.position.dragon.left === 0 ? "return" : void 0;
+    if (!enabled) return;
+    const since = gap(game2);
+    if (since < 3) return;
+    if (!game2.history.some((m) => m.events?.some((e) => e.kind === "ufo")) && eventTarget(game2, "ufo")) return "ufo";
+    if (timers2.drowsy && !game2.position.sleep && !game2.inCheck()) return "sleep";
+    if (since < 5 && Math.random() >= 1 / (6 - since)) return;
+    if (game2.inCheck()) return "cat";
+    const recent = game2.history.filter(isSurprise);
+    const seen = (kind, n) => recent.slice(-n).some((m) => m.events?.some((e) => e.kind === kind));
+    if (recent.length > 1 && !seen("cow", 2) && Math.random() < (game2.position.blocked.length ? 0.15 : 0.06)) return "cow";
+    if (game2.position.blocked.length < 3) {
+      if (!recent.length) return Math.random() < 0.5 ? "cat" : "dog";
+      if (!game2.position.blocked.length || !seen("dog", 2) && (!seen("dog", 3) || Math.random() < 0.5)) return "dog";
+    }
+    if (recent.length === 1 && !recent[0].cat) return "cat";
+    const roll = Math.random();
+    if (roll < 0.11 && !seen("ufo", 4) && eventTarget(game2, "ufo")) return "ufo";
+    if (roll < 0.36 && !seen("return", 2)) return "dragon";
+    if (roll < 0.56 && !game2.position.sleep) return "sleep";
+    return "cat";
+  }
+  function eventTarget(game2, kind, thinker) {
+    const board = game2.board;
+    function choose2(list) {
+      while (list.length) {
+        const [s] = list.splice(Math.floor(Math.random() * list.length), 1);
+        if (game2.canEvent(kind, s)) return s;
+      }
+    }
+    if (kind === "cow") {
+      const messes = game2.position.blocked;
+      const occupied = new Set(Object.keys(board).filter((s) => s !== game2.position.sleep?.square).map((s) => s[1]));
+      const routes = [..."12345678"].map((r) => "d" + r);
+      return choose2(messes.filter((s) => occupied.has(s[1]))) || choose2([...messes]) || choose2(routes.filter((s) => occupied.has(s[1]))) || choose2(routes);
+    }
+    if (kind === "return" || kind === "dog") {
+      if (kind === "dog") {
+        const destination = choose2([...new Set(game2.moves().map((m) => m.to).filter((s) => !board[s]))]);
+        if (destination) return destination;
+      }
+      const empty = [];
+      for (const file of "abcdefgh") for (const rank of "12345678") {
+        const s = file + rank;
+        if (!board[s] && s !== game2.position.dragon?.square) empty.push(s);
+      }
+      return choose2(empty) || (kind === "return" ? choose2([game2.position.dragon.square]) : void 0);
+    }
+    if (kind === "dragon") return choose2(Object.keys(board));
+    const sides = { w: [], b: [] }, points = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+    let lead = 0;
+    for (const [square, p2] of Object.entries(board)) {
+      sides[p2.color].push(square);
+      lead += (p2.color === "w" ? 1 : -1) * points[p2.type];
+    }
+    if (kind === "sleep" && thinker) return choose2(sides[thinker]);
+    if (kind === "ufo" && lead !== 0) return choose2(sides[lead > 0 ? "w" : "b"]);
+    const white3 = Math.random() < (lead > 0 ? 0.7 : lead < 0 ? 0.3 : 0.5);
+    return choose2(sides[white3 ? "w" : "b"]) || choose2(sides[white3 ? "b" : "w"]);
+  }
+  var duration = { dog: 4.4, cow: 17, witch: 8.1, ufo: 3.9, sleep: 1.7, cat: 2.7, dragon: 3.2, return: 3.2, mate: 3.7 };
+  var grazingTime = 3.6;
+  var direction = () => Math.random() < 0.5 ? -1 : 1;
+  var scene = (kind, square, start2, dir = direction()) => ({ kind, square, start: start2, dir, duration: duration[kind] });
+  function catRun(board, move, sleep, dir = direction()) {
+    const rows = {};
+    for (const s of Object.keys(board)) {
+      if ([move.from, move.captureSquare, move.rookFrom, sleep?.square].includes(s)) continue;
+      (rows[s[1]] ??= []).push(s);
+    }
+    const ranks = Object.keys(rows);
+    const crowded = ranks.filter((r) => rows[r].length >= 2);
+    const middle = crowded.filter((r) => r !== "1" && r !== "8");
+    const pool = middle.length ? middle : crowded.length ? crowded : ranks;
+    const rank = pool[Math.floor(Math.random() * pool.length)];
+    return { dir, rank, falls: knockdowns(rows[rank] || []) };
+  }
+  function knockdowns(cast) {
+    const falls = [];
+    while (cast.length && falls.length < 3) {
+      const [s] = cast.splice(Math.floor(Math.random() * cast.length), 1);
+      if (falls.every((other2) => Math.abs(other2.charCodeAt(0) - s.charCodeAt(0)) > 1)) falls.push(s);
+    }
+    return falls;
+  }
+
   // pets.mjs
   var ink = "#2d1636";
   var cream = "#fff6d9";
@@ -1050,28 +1164,48 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
     animal(false, t, (pos - start2) * dir / u * 5.4, moving, sit, 0);
     p.restore();
   }
-  function cowPath({ square, dir, stops, start: start2, duration: duration2 }, now) {
+  function cowPath({ square, dir, stops, start: start2, duration: duration2, falls = [] }, now) {
     const { y, u } = center(square);
     const edge = dir > 0 ? -u : width + u, span = width + 2 * u;
-    const stride = duration2 - stops.length * 1.2;
+    const stride = duration2 - stops.length * grazingTime;
     const t = now - start2, eaten = [];
+    const arrival = (x, offset) => ((x - edge) * dir + offset * u) / span * stride;
+    const bites = stops.map((s) => arrival(center(s).x, -0.49));
+    const since = (x, offset) => {
+      const time2 = arrival(x, offset);
+      return t - time2 - grazingTime * bites.filter((b) => b < time2).length;
+    };
     let elapsed = t, dip = 0, chew = 0, walk = 1;
-    for (const s of stops) {
-      const arrival = ((center(s).x - edge) * dir - 0.49 * u) / span * stride;
-      const pause = elapsed - arrival;
+    for (const [i, s] of stops.entries()) {
+      const pause = elapsed - bites[i];
       if (pause < 0) break;
-      if (pause >= 0.5) eaten.push(s);
-      elapsed -= Math.min(1.2, pause);
-      if (pause < 1.2) {
+      if (pause >= 0.86) eaten.push(s);
+      elapsed -= Math.min(grazingTime, pause);
+      if (pause < grazingTime) {
         walk = 0;
-        dip = clamp2(pause * 2.5) * clamp2((0.93 - pause) * 3);
-        chew = clamp2((pause - 0.46) * 16) * clamp2((1.2 - pause) * 5);
+        dip = clamp2(pause * 1.4) * clamp2((3.15 - pause) * 1.6);
+        chew = clamp2((pause - 0.8) * 8) * clamp2((grazingTime - pause) * 3);
         break;
       }
     }
-    return { x: edge + dir * span * elapsed / stride, y, u, t: t / duration2, dir, walk, dip, chew, eaten, step: span * elapsed / stride / u * 5 };
+    return {
+      x: edge + dir * span * elapsed / stride,
+      y,
+      u,
+      t: t / duration2,
+      dir,
+      walk,
+      dip,
+      chew,
+      eaten,
+      step: span * elapsed / stride / u * 5,
+      rank: square[1],
+      falls,
+      elapsed: t,
+      since
+    };
   }
-  function drawCow({ x, y, u, t, dir, walk, dip, chew, step }) {
+  function drawCow({ x, y, u, elapsed, dir, walk, dip, chew, step }) {
     const back = -43 - 3 * cos(step * 2) * walk;
     const milk = "#fffdf4", shade = "#abb7ed";
     p.save();
@@ -1079,7 +1213,7 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
     p.scale(dir * u / 100, u / 100);
     p.lineCap = "round";
     spot("#21113750", 0, 0, 47, 7);
-    const swish = sin(t * 34);
+    const swish = sin(elapsed * 4);
     stroke(ink, 5, -34, back - 8, -52, back - 13, -59, back + 13 + 13 * swish);
     spot(ink, -60, back + 15 + 13 * swish, 6, 10, 0.5 + 0.4 * swish);
     for (const side of [-1, 1]) {
@@ -1105,7 +1239,7 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
     p.rotate(0.27 * dip + 0.04 * sin(step) * walk);
     for (const side of [-1, 1]) {
       stroke(coat, 8, side * 13, -17, side * 24, -21, side * 21, -32);
-      spot(ink, side * 26, -9, 13, 8, side * (0.32 + 0.18 * sin(t * 45)));
+      spot(ink, side * 26, -9, 13, 8, side * (0.32 + 0.18 * sin(elapsed * 5)));
       spot(pink, side * 27, -8, 7, 4, side * 0.32);
     }
     spot(milk, 0, 0, 26, 26);
@@ -1115,10 +1249,11 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
       if (dip > 0.65 || chew > 0.6) stroke(c, 3, eye - 4, -3, eye, -9, eye + 4, -3);
       else spot(c, eye, -5, 3, 4.5);
     }
-    p.translate(14 + chew * 3 * sin(t * 137), 20 + chew * 2 * cos(t * 137));
+    const jaw = elapsed * 15;
+    p.translate(14 + chew * 3 * sin(jaw), 20 + chew * 2 * cos(jaw));
     spot("#ff7fac", 0, 0, 23, 14);
     for (const side of [-1, 1]) spot(ink, side * 9, -3, 3, 4, side * 0.4);
-    stroke(ink, 2.6, -6, 6, 0, 10 - 6 * chew * sin(t * 137), 6, 6);
+    stroke(ink, 2.6, -6, 6, 0, 10 - 6 * chew * sin(jaw), 6, 6);
     p.restore();
   }
   var crossing = 1.86;
@@ -1267,30 +1402,36 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
     star(c, -8, -124, 6, mint);
     return sprites[color] = canvas2;
   }
-  var whiten = (t) => ease((t - 0.39) / 0.08) - ease((t - 0.67) / 0.12);
-  function spell(scene2, t) {
-    const { x, y, u } = project(0, 0), from = center(scene2.square);
-    const dir = from.x < x ? 1 : -1;
-    const lift = ease(t / 0.17), charge = ease((t - 0.15) / 0.11), beam = ease((t - 0.25) / 0.066);
-    const scale2 = sizeOf("q", from.u + (u - from.u) * lift).h / 158;
-    const sx = from.x + (x - dir * 64 * scale2 - from.x) * lift;
-    const sy2 = from.y + (y + 0.71 * u - from.y) * lift - u * (0.25 * sin2(Math.PI * lift) + 0.046 * sin2(34 * t));
+  var spellTimes = { lift: 1.2, beam: 4.25, reveal: 5.95, revive: 6.45 };
+  var whiten = (t) => ease((t - 5.04) / 0.41) - ease((t - spellTimes.revive) / 0.54);
+  function witchPose(from, t) {
+    const middle = project(0, 0), dir = from.x < middle.x ? 1 : -1;
+    const lift = ease((t - spellTimes.lift) / 2.6);
+    const u = from.u + (middle.u - from.u) * lift, scale2 = sizeOf("q", u).h / 158;
+    const x = from.x + (middle.x - dir * 64 * scale2 - from.x) * lift;
+    const y = from.y + (middle.y + 0.71 * u - from.y) * lift - u * (0.25 * sin2(Math.PI * lift) + 0.046 * sin2(6 * t) * lift);
+    return { x, y, u, dir, scale: scale2, lift, t };
+  }
+  function spell(scene2, { x: sx, y: sy2, u, dir, scale: scale2, lift, t }) {
+    const charge = ease((t - 3.55) / 0.7), beam = ease((t - spellTimes.beam) / 0.34);
     p.save();
-    if (t < 0.5) {
-      p.globalAlpha = lift * 0.72;
+    if (t < spellTimes.reveal) {
+      const glow = ease(t / 0.92);
+      p.globalAlpha = glow * (0.41 + 0.31 * lift);
       p.fillStyle = "#1b103e";
       p.fillRect(0, 0, width, height);
-      p.globalAlpha = lift;
+      p.globalAlpha = glow;
       for (let i = 0; i < 24; i++) {
-        const a = t * 9 + i * 2.4, r = u * (0.67 + i % 9 * 0.086);
-        star(p, sx + cos2(a) * r, sy2 - u * 0.45 + sin2(a) * r, u * (0.027 + 0.015 * sin2(i + 41 * t)), [mint, gold2, pink2, "white"][i % 4]);
+        const a = t * 1.8 + i * 2.4, r = u * (0.62 + i % 9 * 0.086);
+        star(p, sx + cos2(a) * r, sy2 - u * 0.45 + sin2(a) * r, u * (0.027 + 0.015 * sin2(i + 8 * t)), [mint, gold2, pink2, "white"][i % 4]);
       }
+      const ringY = sy2 + u * (0.03 + 0.12 * lift);
       p.beginPath();
-      p.ellipse(sx, y + 0.86 * u, 0.51 * u, 0.13 * u, 0, 0, tau2);
+      p.ellipse(sx, ringY, 0.51 * u, 0.13 * u, 0, 0, tau2);
       p.strokeStyle = "#cfafff";
       p.lineWidth = 0.026 * u;
       p.stroke();
-      for (let i = 0; i < 8; i++) star(p, sx + 0.51 * u * cos2(i * tau2 / 8 + t * 15), y + u * (0.86 + 0.13 * sin2(i * tau2 / 8 + t * 15)), 0.045 * u, gold2);
+      for (let i = 0; i < 8; i++) star(p, sx + 0.51 * u * cos2(i * tau2 / 8 + t * 3), ringY + u * 0.13 * sin2(i * tau2 / 8 + t * 3), 0.045 * u, gold2);
       p.globalAlpha = 1;
       p.save();
       p.translate(sx, sy2);
@@ -1302,7 +1443,7 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
       p.scale(dir, 1);
       for (let ring = 0; ring < 2; ring++) {
         p.save();
-        p.rotate((ring ? 1 : -1) * 18 * t);
+        p.rotate((ring ? 1 : -1) * 4 * t);
         p.strokeStyle = ring ? mint : gold2;
         p.lineWidth = u * 0.016;
         const r = u * charge * (0.16 + 0.09 * ring);
@@ -1316,7 +1457,7 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
         p.restore();
       }
       if (beam) {
-        const wide = ease((t - 0.376) / 0.107), span = Math.hypot(width, height);
+        const wide = ease((t - 4.89) / 0.58), span = Math.hypot(width, height);
         const top = -beam * (sy2 - 96 * scale2 + u * 0.09);
         for (const [size, color] of [[1, "#ae8eff"], [0.8, mint], [0.62, "#fff7bd"], [0.51, "white"]]) {
           const r = (u * 0.32 * beam + span * wide) * size;
@@ -1331,7 +1472,7 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
           p.fill();
         }
         for (let i = 0; i < 16; i++) {
-          const f = (i * 0.61 + t * 8) % 1;
+          const f = (i * 0.61 + t * 1.55) % 1;
           star(p, (i % 2 ? 1 : -1) * u * (0.22 + 0.28 * f), top * f, u * beam * 0.055 * sin2(f * Math.PI), i % 3 ? mint : gold2);
         }
       }
@@ -1343,118 +1484,17 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
         p.fillRect(-flare / (i + 1), -r, 2 * flare / (i + 1), r * 2);
       }
     } else {
-      const fade = 1 - ease((t - 0.84) / 0.16);
+      const fade = 1 - ease((t - 7.25) / 0.85);
       p.globalAlpha = fade * 0.24;
       p.fillStyle = "#b292ff";
       p.fillRect(0, 0, width, height);
       for (let i = 0; i < 85; i++) {
-        const f = (i * 0.71 + t * 2.8) % 1;
+        const f = (i * 0.71 + t * 0.54) % 1;
         p.globalAlpha = fade * sin2(Math.PI * f);
         star(p, width * (i * 0.618 % 1), height * (1 - f), u * (0.045 + i % 4 * 0.019), [gold2, violet, mint, pink2, "white"][i % 5]);
       }
     }
     p.restore();
-  }
-
-  // surprises.mjs
-  function newTimers() {
-    return { idle: 0, drowsy: null };
-  }
-  function nextTurn(timers2) {
-    timers2.idle = 0;
-  }
-  var roundOf = (game2, thinking = false) => Math.ceil((game2.history.length + Number(thinking)) / 2);
-  var isSurprise = (m) => m.cat || m.events?.length || m.promotion === "w";
-  function gap(game2) {
-    return game2.history.length - 1 - game2.history.findLastIndex(isSurprise);
-  }
-  function timedEvent(timers2, game2, dt, thinking) {
-    if (!thinking || timers2.idle >= 90) return;
-    timers2.idle += dt;
-    if (timers2.idle < 90 || game2.result() || Math.random() >= 0.8) return;
-    timers2.drowsy = game2.turn;
-    if (gap(game2) >= 3 && !game2.position.sleep && !game2.position.dragon && !game2.inCheck()) return "sleep";
-  }
-  function moveEvent(timers2, game2, enabled = true) {
-    if (game2.result()) return;
-    if (game2.position.dragon) return game2.position.dragon.left === 0 ? "return" : void 0;
-    if (!enabled) return;
-    const since = gap(game2);
-    if (since < 3) return;
-    if (!game2.history.some((m) => m.events?.some((e) => e.kind === "ufo")) && eventTarget(game2, "ufo")) return "ufo";
-    if (timers2.drowsy && !game2.position.sleep && !game2.inCheck()) return "sleep";
-    if (since < 5 && Math.random() >= 1 / (6 - since)) return;
-    if (game2.inCheck()) return "cat";
-    const recent = game2.history.filter(isSurprise);
-    const seen = (kind, n) => recent.slice(-n).some((m) => m.events?.some((e) => e.kind === kind));
-    if (recent.length > 1 && !seen("cow", 2) && Math.random() < (game2.position.blocked.length ? 0.15 : 0.06)) return "cow";
-    if (game2.position.blocked.length < 3) {
-      if (!recent.length) return Math.random() < 0.5 ? "cat" : "dog";
-      if (!game2.position.blocked.length || !seen("dog", 2) && (!seen("dog", 3) || Math.random() < 0.5)) return "dog";
-    }
-    if (recent.length === 1 && !recent[0].cat) return "cat";
-    const roll = Math.random();
-    if (roll < 0.11 && !seen("ufo", 4) && eventTarget(game2, "ufo")) return "ufo";
-    if (roll < 0.36 && !seen("return", 2)) return "dragon";
-    if (roll < 0.56 && !game2.position.sleep) return "sleep";
-    return "cat";
-  }
-  function eventTarget(game2, kind, thinker) {
-    const board = game2.board;
-    function choose2(list) {
-      while (list.length) {
-        const [s] = list.splice(Math.floor(Math.random() * list.length), 1);
-        if (game2.canEvent(kind, s)) return s;
-      }
-    }
-    if (kind === "cow") {
-      const messes = game2.position.blocked;
-      return choose2([...messes]) || choose2([..."34562718"].map((r) => "d" + r).filter((s) => !messes.some((m) => m[1] === s[1])));
-    }
-    if (kind === "return" || kind === "dog") {
-      if (kind === "dog") {
-        const destination = choose2([...new Set(game2.moves().map((m) => m.to).filter((s) => !board[s]))]);
-        if (destination) return destination;
-      }
-      const empty = [];
-      for (const file of "abcdefgh") for (const rank of "12345678") {
-        const s = file + rank;
-        if (!board[s] && s !== game2.position.dragon?.square) empty.push(s);
-      }
-      return choose2(empty) || (kind === "return" ? choose2([game2.position.dragon.square]) : void 0);
-    }
-    if (kind === "dragon") return choose2(Object.keys(board));
-    const sides = { w: [], b: [] }, points = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
-    let lead = 0;
-    for (const [square, p2] of Object.entries(board)) {
-      sides[p2.color].push(square);
-      lead += (p2.color === "w" ? 1 : -1) * points[p2.type];
-    }
-    if (kind === "sleep" && thinker) return choose2(sides[thinker]);
-    if (kind === "ufo" && lead !== 0) return choose2(sides[lead > 0 ? "w" : "b"]);
-    const white3 = Math.random() < (lead > 0 ? 0.7 : lead < 0 ? 0.3 : 0.5);
-    return choose2(sides[white3 ? "w" : "b"]) || choose2(sides[white3 ? "b" : "w"]);
-  }
-  var duration = { dog: 4.4, cow: 5.6, witch: 5.2, ufo: 3.9, sleep: 1.7, cat: 2.7, dragon: 3.2, return: 3.2, mate: 3.7 };
-  var direction = () => Math.random() < 0.5 ? -1 : 1;
-  var scene = (kind, square, start2, dir = direction()) => ({ kind, square, start: start2, dir, duration: duration[kind] });
-  function catRun(board, move, sleep, dir = direction()) {
-    const rows = {};
-    for (const s of Object.keys(board)) {
-      if ([move.from, move.captureSquare, move.rookFrom, sleep?.square].includes(s)) continue;
-      (rows[s[1]] ??= []).push(s);
-    }
-    const ranks = Object.keys(rows);
-    const crowded = ranks.filter((r) => rows[r].length >= 2);
-    const middle = crowded.filter((r) => r !== "1" && r !== "8");
-    const pool = middle.length ? middle : crowded.length ? crowded : ranks;
-    const rank = pool[Math.floor(Math.random() * pool.length)];
-    const cast = rows[rank] || [], falls = [];
-    while (cast.length && falls.length < 3) {
-      const [s] = cast.splice(Math.floor(Math.random() * cast.length), 1);
-      if (falls.every((other2) => Math.abs(other2.charCodeAt(0) - s.charCodeAt(0)) > 1)) falls.push(s);
-    }
-    return { dir, rank, falls };
   }
 
   // dragon.mjs
@@ -2135,31 +2175,33 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
     }
     p.restore();
   }
-  function dodgeCat(a, cat) {
-    const { dir, elapsed, after: after2, falls } = cat;
-    const distance = (a.q.x - cat.x) * dir / cat.u - 0.47;
-    if (distance > 3.3) return;
+  function dodgeAnimal(a, animal2) {
+    const { dir, elapsed, after: after2, falls, since } = animal2;
+    const cow = !!since;
+    const distance = (a.q.x - animal2.x) * dir / animal2.u - (cow ? 0.58 : 0.47);
+    const alarm = cow ? 1.85 : 3.3;
+    if (distance > alarm || cow && since(a.q.x, 1.32) > 0.64) return;
     a.emoji = null;
     const hit = falls.includes(a.square);
     a.profile = false;
     a.look = -dir;
     if (distance > 0) {
-      const fear = clamp6((3.3 - distance) * 1.6);
+      const fear = clamp6((alarm - distance) * 1.6);
       a.mode = "scared";
       a.up = 0;
       a.shake = 0.044 * Math.sin(elapsed * 69) * fear;
       a.lean = dir * 0.21 * fear;
       a.lift = (0.06 + 0.06 * Math.sin(elapsed * 28)) * fear;
-      if (hit && distance < 2.85) a.emoji = "scared";
+      if (hit && distance < alarm - 0.45) a.emoji = "scared";
     } else if (!hit) {
-      const jump = clamp6(-distance / 2.4);
+      const jump = clamp6(cow ? since(a.q.x, -0.58) / 1.05 : -distance / 2.4);
       a.lift = 0.34 * Math.sin(pi * jump);
       a.lean = -dir * 0.25 * Math.sin(2 * pi * jump);
       a.look = dir;
       a.mode = jump < 0.8 ? "scared" : "watch";
     } else {
-      const fall = ease2(clamp6(-distance / 1.08));
-      const rise = clamp6((after2 - 0.045 * (3.5 + a.x * dir)) / 0.43);
+      const fall = ease2(clamp6(cow ? since(a.q.x, -0.58) / 0.3 : -distance / 1.08));
+      const rise = cow ? clamp6(since(a.q.x, 1.32) / 0.55) : clamp6((after2 - 0.045 * (3.5 + a.x * dir)) / 0.43);
       const down = fall * (1 - ease2(rise));
       a.mode = rise > 0.42 ? "happy" : "dizzy";
       a.lean = dir * (1.46 * down - 0.26 * Math.sin(pi * rise));
@@ -2179,11 +2221,12 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
     const elapsed = an ? now - an.start : 0, path = an ? journey(an, elapsed) : null;
     const cat = m?.cat && elapsed < duration.cat ? catPath(m.cat, place2(at("a" + m.cat.rank)), elapsed) : null;
     const cow = scene2?.kind === "cow" ? cowPath(scene2, now) : null;
-    const magic = scene2?.kind === "witch";
+    const visitor = cow || cat;
+    const magic = scene2?.kind === "witch" ? witchPose(place2(at(scene2.square)), now - scene2.start) : null;
     const options = state.options;
     const cap = options.find((x) => x.captured && x.to === hover) || options.find((x) => x.captured);
     const threat = m?.captureSquare || cap?.captureSquare;
-    const focus = cow || (cat?.t < 1 ? cat : path ? project(path.x, path.z) : scene2 ? center(scene2.square) : selected ? center(selected) : null);
+    const focus = magic || cow || (cat?.t < 1 ? cat : path ? project(path.x, path.z) : scene2 ? center(scene2.square) : selected ? center(selected) : null);
     if (!state.march) showTiles(state, options, cap);
     const messes = state.blocked || [];
     const visible = cow ? messes.filter((s) => !cow.eaten.includes(s)) : scene2?.kind === "dog" && progress >= 0.58 ? [...messes, scene2.square] : messes;
@@ -2203,13 +2246,13 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
       const smell = smells.find((q) => Math.max(Math.abs(a.x - q.x), Math.abs(a.z - q.z)) === 1);
       const rebuff = state.rebuff?.square === square ? now - state.rebuff.start : Infinity;
       if (magic) {
-        if (progress < 0.5) {
+        if (magic.t < spellTimes.reveal) {
           a.mode = "scared";
           a.look = Math.sign(focus.x - center(square).x);
-          a.shake = 0.04 * Math.sin(now * 45) * clamp6(progress * 3);
-          a.lift = type === "k" ? 0 : 0.27 * ease2(clamp6((progress - 0.26) * 5));
+          a.shake = 0.04 * Math.sin(now * 45) * clamp6((magic.t - spellTimes.beam + 1) * 0.8);
+          a.lift = type === "k" ? 0 : 0.27 * ease2(clamp6(magic.t - spellTimes.beam));
         } else if (type !== "k") {
-          const rise = clamp6((progress - 0.695 - 0.011 * (a.x + 3.5)) / 0.17);
+          const rise = clamp6((magic.t - spellTimes.revive - 0.06 * (a.x + 3.5)) / 0.95);
           a.zoom = 0.16 + 0.84 * ease2(rise) + 0.35 * Math.sin(pi * rise);
           a.lift = 0.41 * Math.sin(pi * rise);
           a.lean = 0.32 * Math.sin(2 * pi * rise);
@@ -2352,7 +2395,7 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
       }
       if (type === "n" && !a.look) a.look = a.x < 0 ? 1 : -1;
       a.q = place2(a);
-      if (cat && square[1] === cat.rank && !mover && !rook2 && !danger && square !== nap) dodgeCat(a, cat);
+      if (visitor && square[1] === visitor.rank && !mover && !rook2 && !danger && square !== nap) dodgeAnimal(a, visitor);
       actors.push(a);
     }
     actors.sort((a, b) => a.q.depth - b.q.depth);
@@ -2432,7 +2475,7 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
     if (cat) drawCat(cat);
     if (scene2?.kind === "dog") drawDog(scene2.square, progress, scene2.dir);
     if (cow) drawCow(cow);
-    if (magic) spell(scene2, progress);
+    if (magic) spell(scene2, magic);
     if (ship) {
       const a = actors.find((a2) => a2.victim);
       saucer(ship, (lift, dy, dx) => {
@@ -2451,8 +2494,16 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
 
   // sound.mjs
   var audio;
+  var spellGain;
   var leftFoot = false;
   var voices = {};
+  function stopSpell() {
+    if (!spellGain) return;
+    const now = audio.currentTime;
+    spellGain.gain.setValueAtTime(1, now);
+    spellGain.gain.linearRampToValueAtTime(0, now + 0.04);
+    spellGain = null;
+  }
   function voice(name) {
     const rate = 24e3, tau3 = 2 * Math.PI;
     const [length, volume] = {
@@ -2460,7 +2511,9 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
       neigh: [1.25, 0.07],
       meow: [0.78, 0.085],
       cow: [1.34, 0.085],
-      dragon: [3.2, 0.105]
+      dragon: [3.2, 0.105],
+      levitate: [3.05, 0.056],
+      spellBeam: [2.1, 0.09]
     }[name];
     const buffer = audio.createBuffer(1, Math.round(rate * length), rate);
     const samples = buffer.getChannelData(0);
@@ -2501,6 +2554,17 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
         const call = Math.tanh(2.2 * sin5(phase) + 0.27 * sin5(whistle) + 0.21 * noise);
         const voice2 = 0.4 * call + 1.6 * high(call) + 0.32 * sin5(whistle + 0.71 * sin5(phase)) + 0.37 * air(noise);
         value2 = voice2 * ramp(t / 0.073) * ramp((length - t) / 0.42) * (1 - shake * (0.44 - 0.44 * sin5(tremolo)));
+      } else if (name === "levitate") {
+        const f = t / length, lift = f * f * (3 - 2 * f);
+        phase += tau3 * 220 * 3 ** lift * (1 + 4e-3 * sin5(26 * t)) / rate;
+        const shimmer = sin5(phase) + 0.52 * sin5(phase * 1.5) + 0.27 * sin5(phase * 2 + sin5(14 * t));
+        value2 = shimmer * (0.78 + 0.22 * sin5(10 * t + 5 * t * t)) * ramp(t / 0.52) * ramp((length - t) / 0.35);
+      } else if (name === "spellBeam") {
+        const rise = ramp(t / 0.89), fall = ramp((length - t) / 1.23);
+        phase += tau3 * 138 * 8 ** rise / rate;
+        const wind = 2 * wing2(noise) + rise * (mid(noise) + 2 * high(noise) + air(noise));
+        const hum = sin5(tau3 * 110 * t) + 0.57 * sin5(tau3 * 165 * t);
+        value2 = ramp(t / 0.13) * fall * (wind + hum * 0.24 + sin5(phase) * 0.31 * (1 - rise));
       } else if (name === "cow") {
         const pitch = 95 + 52 * ramp(t / 0.28) - 63 * ramp((t - 0.5) / 0.8) + 3 * sin5(t * 24);
         phase += tau3 * (pitch + 3 * noise) / rate;
@@ -2536,7 +2600,7 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
         gain.gain.setValueAtTime(0, time2);
         gain.gain.linearRampToValueAtTime(volume, time2 + 4e-3);
         gain.gain.exponentialRampToValueAtTime(1e-4, time2 + length);
-        source.connect(gain).connect(audio.destination);
+        source.connect(gain).connect(output);
         source.start(time2);
         source.stop(time2 + length);
       }, note = function(hz, end, length, volume, delay = 0, wave2 = "sine") {
@@ -2550,15 +2614,23 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
       if (audio.state === "suspended") audio.resume().catch(() => {
       });
       const now = audio.currentTime;
+      let output = audio.destination;
+      if (["witch", "levitate", "spellBeam", "revive"].includes(name)) {
+        stopSpell();
+        output = spellGain = audio.createGain();
+        output.connect(audio.destination);
+      }
       switch (name) {
         case "chuckle":
         case "neigh":
         case "meow":
         case "cow":
+        case "levitate":
+        case "spellBeam":
         case "dragon": {
           const actor = audio.createBufferSource();
           actor.buffer = voices[name] ??= voice(name);
-          actor.connect(audio.destination);
+          actor.connect(output);
           actor.start(now);
           break;
         }
@@ -2582,13 +2654,18 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
           break;
         }
         case "witch":
-          for (const [i, hz] of [392, 494, 587, 784, 988, 1175, 1568].entries()) {
-            note(hz, hz * 1.01, 0.65, 0.043, 0.26 + i * 0.145);
-            note(hz / 2, hz, 0.5, 0.03, 0.34 + i * 0.145, "triangle");
+        case "revive": {
+          const rise = name === "revive";
+          const bells = rise ? [523, 659, 784, 988, 1047, 1319, 1568, 2093] : [440, 659, 988, 1047];
+          for (const [i, hz] of bells.entries()) {
+            const delay = i * (rise ? 0.106 : 0.174);
+            note(hz, hz, 0.78, 0.034, delay);
+            note(hz * 2.012, hz * 2, 0.34, 9e-3, delay);
+            note(hz * 0.998, hz, 0.61, 0.012, delay + 0.13);
           }
-          note(146, 1175, 1.3, 0.062, 1.29, "triangle");
-          for (const hz of [392, 494, 587, 988]) note(hz, hz, 1.27, 0.041, 3.39);
+          if (rise) for (const hz of [262, 330, 392]) note(hz, hz, 1.15, 0.022, 0.42, "triangle");
           break;
+        }
         case "dog":
           for (let i = 0; i < 6; i++) note(235 + i % 2 * 80, 98, 0.122, 0.049, 0.16 + i * 0.266, "triangle");
           break;
@@ -2843,7 +2920,7 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
     for (const m of batch) {
       const played = game.move(m);
       if (m.cat) played.cat = m.cat;
-      for (const e of m.events || []) if (game.event(e.kind, e.square)) Object.assign(game.position.events.at(-1), { round: e.round, dir: e.dir });
+      for (const e of m.events || []) if (game.event(e.kind, e.square)) Object.assign(game.position.events.at(-1), e);
     }
     timers = newTimers();
     message("");
@@ -2861,6 +2938,7 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
   }
   function audio2() {
     sound = !sound;
+    if (!sound) stopSpell();
     const name = sound ? "Mute sound" : "Enable sound";
     $("sound").title = name;
     $("sound").setAttribute("aria-label", name);
@@ -2950,7 +3028,7 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
       S.board = game.board;
       S.bench = game.position.bench;
       S.sleep = game.position.sleep;
-      startScene("cow", cow.square, () => sync(), null, cow.dir);
+      startScene("cow", cow.square, () => sync(), null, cow);
     });
   }
   function demo() {
@@ -2963,17 +3041,18 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
     animate(m, endPreview);
     S.action.duration += 1;
   }
-  function startScene(kind, square, done, piece = S.board[square], dir) {
+  function startScene(kind, square, done, piece = S.board[square], saved) {
     clear();
     message("");
     cpuAt = 0;
     press = null;
     $("undo").disabled = $("hint").disabled = true;
-    S.scene = scene(kind, square, time(), dir);
+    S.scene = scene(kind, square, time(), saved?.dir);
     S.scene.piece = piece;
     if (kind === "cow") {
       S.scene.stops = S.blocked.filter((s) => s[1] === square[1]).sort((a, b) => S.scene.dir * (center(a).x - center(b).x));
-      S.scene.duration += 1.2 * S.scene.stops.length;
+      S.scene.duration += grazingTime * S.scene.stops.length;
+      S.scene.falls = saved?.falls ?? knockdowns(Object.keys(S.board).filter((s) => s[1] === square[1] && s !== S.sleep?.square));
     }
     $("turn").textContent = { ufo: "UFO!", dog: "Dog on the loose!", cow: "Cow crossing!", witch: "Witching hour!", sleep: "Nap time", dragon: "Dragon!", return: "Back again!", mate: "Checkmate!" }[kind];
     finishAction = done;
@@ -2993,8 +3072,10 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
       if (!result) message({ dog: square + " is blocked!", cow: cleared.length ? "Cow cleared " + cleared.join(", ") + "!" : "Mooo!", ufo: label + " taken from " + square + "!", sleep: label + " asleep for 3 rounds", dragon: label + " away for 2 rounds", return: label + " back on " + square + "!" }[kind], 2500);
     }, piece);
     event.dir = S.scene.dir;
+    if (kind === "cow") event.falls = S.scene.falls;
   }
   function endPreview() {
+    stopSpell();
     $("flash").style.opacity = 0;
     S.action = S.scene = finishAction = null;
     previewing = false;
@@ -3046,6 +3127,14 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
     const m = g.move({ from: "g1", to: "f3" });
     m.cat = catRun(S.board, m);
     animate(m, next);
+  }
+  function watchCow() {
+    const g = new Chess();
+    for (const step of ["b2b4", "h7h5", "e2e4", "h5h4", "d2d3"]) g.move({ from: step.slice(0, 2), to: step.slice(2) });
+    g.event("dog", "d4");
+    previewing = true;
+    showPosition(g);
+    startScene("cow", "d4", endPreview);
   }
   function watchWitch() {
     const g = new Chess();
@@ -3103,7 +3192,7 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
     return {
       file: [["New game...", newGame, blocked], ["Move history...", history], ["How to play...", help, blocked], ["About...", about, blocked]],
       edit: [["Undo", undo, blocked || !canUndo()], ["Redo", redo, blocked || !replies.length]],
-      move: [["Hint", hint, waiting], ["Replay last move", replay, blocked || !game.history.length], ["Watch a capture", demo, blocked], ["Watch surprises", watchEvents, blocked], ["Watch the Witch", watchWitch, blocked], ["Watch checkmate", watchMate, blocked], ["Flip sides", flip, blocked]],
+      move: [["Hint", hint, waiting], ["Replay last move", replay, blocked || !game.history.length], ["Watch a capture", demo, blocked], ["Watch surprises", watchEvents, blocked], ["Watch the cow", watchCow, blocked], ["Watch the Witch", watchWitch, blocked], ["Watch checkmate", watchMate, blocked], ["Flip sides", flip, blocked]],
       settings: [
         [flag(view.pitch > 1, "High view"), () => {
           view.pitch = view.pitch > 1 ? 0.768 : 1.31;
@@ -3283,13 +3372,17 @@ dialog:has(img) button:last-child:not(:hover,:focus-visible){background:#f3e9ff;
     }
     const event = S.scene;
     if (event) {
-      const phase = (t - event.start) / event.duration;
+      const elapsed = t - event.start, phase = elapsed / event.duration;
       if (event.kind === "witch") {
-        $("flash").style.opacity = whiten(phase);
-        if (phase >= 0.54 && event.reveal) {
+        $("flash").style.opacity = whiten(elapsed);
+        if (elapsed >= spellTimes.reveal && event.reveal) {
           event.reveal();
           event.reveal = null;
-          soundFX("wake");
+        }
+        const effect = elapsed >= spellTimes.revive ? "revive" : elapsed >= spellTimes.beam ? "spellBeam" : elapsed >= spellTimes.lift ? "levitate" : null;
+        if (effect && event.effect !== effect && phase < 1) {
+          event.effect = effect;
+          soundFX(effect);
         }
       }
       if (event.kind === "dog" && phase >= 0.58 && !event.plop) {
